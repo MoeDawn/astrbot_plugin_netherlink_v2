@@ -66,7 +66,7 @@
         <button type="button" class="tab" data-target="diagnostics">配置诊断</button>
         <button type="button" class="tab" data-target="players">在线玩家</button>
         <button type="button" class="tab" data-target="audit">指令审计</button>
-        <button type="button" class="tab" data-target="actions">动作</button>
+        <button type="button" class="tab" data-target="actions">工具</button>
         <button type="button" class="tab" data-target="commands">快捷指令</button>
         <button type="button" class="tab" data-target="prompts">文案</button>
       </nav>
@@ -356,34 +356,31 @@
           </div>
         </section>
 
-        <!-- ================= 结构化动作 ================= -->
+        <!-- ================= AI 游戏工具 ================= -->
         <section class="panel" id="section-actions" hidden>
           <div class="panel__head">
-            <h2 class="panel__title">结构化动作</h2>
+            <h2 class="panel__title">AI 游戏工具</h2>
             <span class="panel__hint">
-              来自 <code>actions.yaml</code>。每个动作注册成一个 LLM 工具，AI 只填参数、命令由插件拼
+              插件内置的 LLM 工具，只读。价格由插件按价目表算，AI 只填参数；说明与价目表在「文案」页改
             </span>
           </div>
           <p class="msg" id="actions-msg" role="status"></p>
           <div class="alert alert--error" id="actions-error" role="alert" hidden></div>
           <div class="alert alert--warn" id="actions-stale" role="status" hidden></div>
-          <p class="hint" id="actions-path"></p>
 
           <div class="toolbar">
             <button type="button" class="btn" id="actions-reload">重新读取</button>
-            <button type="button" class="btn btn--danger" id="actions-reset">重置为默认目录</button>
           </div>
-          <p class="msg" id="actions-reset-result" role="status"></p>
 
           <div class="table-wrap">
             <table class="table">
               <thead>
                 <tr>
                   <th>工具名</th>
-                  <th>说明</th>
+                  <th>用途</th>
+                  <th>收费</th>
                   <th>确认卡</th>
-                  <th>定价</th>
-                  <th>步骤</th>
+                  <th>状态</th>
                   <th>参数</th>
                 </tr>
               </thead>
@@ -419,7 +416,7 @@
             <div>
               <h2 class="panel__title">文案</h2>
               <p class="panel__hint" id="prompts-intro">
-                提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。
+                提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。物品价目表在「价目表」分组里。
               </p>
             </div>
             <div class="toolbar toolbar--tight">
@@ -469,25 +466,10 @@
       </div>
     </dialog>
 
-    <dialog class="dialog" id="actions-reset-dialog" aria-labelledby="actions-reset-dialog-title">
-      <h3 class="dialog__title" id="actions-reset-dialog-title">用插件自带的默认动作目录覆盖当前目录？</h3>
-      <p class="dialog__text">
-        用途：插件升级后动作格式变了，而你机器上那份 <code>actions.yaml</code> 还是旧版，于是动作可能一个都注册不上——症状是 AI 说「没有这个工具」。
-      </p>
-      <p class="dialog__text dialog__text--warn">
-        当前文件会先备份成同目录的 <code>actions.yaml.bak</code>，但那份备份<strong>不会</strong>被插件读取，你手改过的内容需要自己粘回来。
-      </p>
-      <p class="dialog__text">重置后要<strong>重载或重启插件</strong>才生效。</p>
-      <div class="dialog__actions">
-        <button type="button" class="btn" id="actions-reset-dialog-cancel">取消</button>
-        <button type="button" class="btn btn--danger" id="actions-reset-confirm">确认重置</button>
-      </div>
-    </dialog>
-
     <dialog class="dialog" id="prompts-reset-dialog" aria-labelledby="prompts-reset-dialog-title">
       <h3 class="dialog__title" id="prompts-reset-dialog-title">把全部文案恢复为默认？</h3>
       <p class="dialog__text">
-        提示词与消息模板一共 26 条，全部会回到插件自带的默认值。
+        提示词、价目表与消息模板一共 37 条，全部会回到插件自带的默认值。
       </p>
       <p class="dialog__text dialog__text--warn">
         你保存过的改动会被<strong>覆盖</strong>，且没有撤销按钮。只想恢复某一条的话，关掉这个对话框，用那条卡片上的「恢复默认」。

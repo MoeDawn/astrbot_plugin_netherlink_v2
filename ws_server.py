@@ -355,12 +355,6 @@ class WsServer:
                 bool(data.get("ok", False)),
                 str(data.get("detail") or ""),
             ))
-        elif mtype == "action_confirm":
-            self._spawn(self.plugin.actions.handle_action_confirm(
-                str(data.get("player") or ""),
-                data.get("token"),
-                server_id,
-            ))
         else:
             await self.plugin.dispatcher.dispatch_mc_event(mtype, data, server_id)
 

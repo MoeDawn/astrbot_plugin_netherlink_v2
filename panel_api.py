@@ -8,7 +8,7 @@
 
 与 `BindingService(self)` / `KarmaService(self)` 同模式：**持有 plugin 引用**做跨域
 操作（`plugin.karma.*` / `plugin.bindings.*` / `plugin._mc_conns` /
-`plugin.commands.run_console_cmd` / `plugin.actions.actions_path()` …），自己只拥有「面板」这一层：
+`plugin.commands.run_console_cmd` …），自己只拥有「面板」这一层：
 入参校验 + 整形调用。整形逻辑全在 `panel.py`（那部分脱离 AstrBot 可单测）。
 
 🔴 **本模块刻意不 import `astrbot.api.web`**：`json_response` / `error_response` /
@@ -24,7 +24,7 @@
 `self.plugin._command_payload(...)` 调，仍留在插件上。
 
 ⚠️ **数据根不从本模块取**（与 `nl_binding_svc` 同一条教训）：本模块不调
-`get_astrbot_plugin_data_path()`，只经 `plugin._audit_path` / `plugin.actions.actions_path()`
+`get_astrbot_plugin_data_path()`，只经 `plugin._audit_path`
 拿路径——测试重定向的是 **main 模块的名字绑定**，本模块自己 import 一份再调用，
 在真机上会写进真实数据目录。
 """
@@ -44,17 +44,17 @@ from astrbot.api import logger
 # **顶层模块**，那时只有 `import x` 能用。写成裸导入 = 插件**整个加载失败**
 # （不是「面板不可用」，而是 QQ↔MC 互通 / 好感度 / 指令执行一起没）。
 try:
-    from . import actions
     from . import audit
     from . import bindings
     from . import defaults
+    from . import mc_tools
     from . import panel
     from .prompt_store import PromptValidationError
 except ImportError:  # 插件以顶层模块方式加载时
-    import actions
     import audit
     import bindings
     import defaults
+    import mc_tools
     import panel
     from prompt_store import PromptValidationError
 
@@ -595,111 +595,25 @@ class PanelApi:
             return self.error_response("读取配置诊断失败")
 
     async def api_actions(self):
-        """GET 结构化动作列表（含目录错误）。
+        """GET AI 游戏工具列表（含注册错误）。
 
-        🔴 **目录错误必须能看见**：`actions.register_tools` 在目录有坏条目时
-        **一个动作都不注册**（宁可全不注册，也不要半套规则）。只记一条 ERROR 的话，
-        症状是「AI 说没这个工具」，与「压根没配」一模一样 —— 2026-10-11 真机
-        就栽在这：落地的 `actions.yaml` 是旧版（缺 `apply`），新校验判它坏，
-        `give_item` / `swap_items` 全没注册，而面板上什么都看不见。
+        🔴 **注册错误必须能看见**：注册失败时 AI 会说「没有这个工具」，与「没开」
+        长得一样 —— 只记一条 ERROR 的话，面板上什么都看不见（2026-10-11 真机教训）。
         """
         if not self.available:
             return _panel_unavailable()
         try:
-            acts = []
-            dir_ver = 0
-            path = str(self.plugin.actions.actions_path())
-            want_version = self.plugin.actions.default_dir_version()
-            if self.plugin.enable_actions:
-                loaded = False
-                try:
-                    acts = actions.load_actions_cached(path)
-                    loaded = True
-                    # 🔴 **不要无条件清 `_actions_error`**：它代表「本次插件加载
-                    # 的注册结果」，而面板「重新读取」不会重新注册工具。用户
-                    # 刚修好目录就清掉它，会出现「面板看起来健康、AI 仍没有
-                    # 工具」的静默失败 —— 工具名集合为空就是证据。
-                    if self.plugin._action_tool_names:
-                        self.plugin._actions_error = ""
-                except Exception as e:
-                    # 面板这条路径自己读一遍：可能比注册时更糟（用户刚改坏）
-                    self.plugin._actions_error = str(e)
-                    # 错误优先：坏目录不叠加「版本旧」提示。
-                    self.plugin._actions_stale_hint = ""
-                # 目录 version 单独读一次：`load_actions` 只回动作列表，不回版本。
-                try:
-                    _doc, dir_ver = actions.load_actions_doc(path)
-                except Exception:
-                    dir_ver = 0
-                # 用户手动把目录改到最新后，旧的「版本低」提示必须消失。
-                # ⚠️ 这里只清提示、不重复打 warning —— 面板每次刷新都读一遍，
-                #    重复打日志会把真正的告警淹掉。
-                if want_version and dir_ver >= want_version:
-                    self.plugin._actions_stale_hint = ""
-                # 目录现在可读，但启动时一个工具都没注册：用黄色提示告诉
-                # 用户「还得重载插件」。不能把启动错误抹掉。
-                if (loaded and self.plugin._actions_error
-                        and not self.plugin._action_tool_names):
-                    self.plugin._actions_stale_hint = (
-                        "目录现在可以读取，但本次插件加载时没有注册任何工具。"
-                        "请热重载或重启插件后再生效。")
+            specs = mc_tools.tool_specs()
             return self.json_response(panel.actions_view(
-                acts, self.plugin.enable_actions,
-                path,
-                self.plugin._actions_error,
-                plugin_version=str(getattr(self.plugin, "netherlink_version", "") or ""),
-                dir_version=dir_ver,
-                want_version=want_version,
-                stale_hint=getattr(self.plugin, "_actions_stale_hint", ""),
+                specs,
+                getattr(self.plugin, "_action_tools", {}) or {},
+                self.plugin.enable_actions,
+                str(getattr(self.plugin, "_tools_error", "") or ""),
+                descs={s.name: self.plugin.prompts.get(s.desc_id) for s in specs},
             ))
         except Exception as e:
-            logger.error(f"NetherLink: 面板读取动作列表失败: {e}")
-            return self.error_response("读取动作列表失败")
-
-    async def api_actions_reset(self):
-        """POST 把动作目录重置为**插件自带默认**（先备份原文件）。
-
-        🔴 **为什么要有这个按钮**：`actions.ensure_actions_file` **从不覆盖**已存在的
-        文件（那是给人改的），所以升级插件后用户目录还是旧版。2026-10-11 真机
-        就栽在这：旧版 `give_item` 有 `confirm` 无 `apply`，新校验判它坏 ⇒
-        **一个动作都不注册**，而界面上什么都看不见。
-
-        ⚠️ **必须先备份**：用户可能改过那份目录，直接覆盖等于删他的配置。
-        备份名带 `.bak`，同目录、可手动找回。
-        ⚠️ 重置后**要热重载或重启**才生效（工具注册发生在插件加载期）。
-        """
-        if not self.available:
-            return _panel_unavailable()
-        try:
-            src = Path(__file__).resolve().parent / "actions.default.yaml"
-            if not src.is_file():
-                return self.error_response("找不到插件自带的默认动作目录")
-            dst = self.plugin.actions.actions_path()
-            backup = ""
-            if dst.exists():
-                backup = str(dst) + ".bak"
-                dst.replace(backup)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(src.read_bytes())
-            logger.info(f"NetherLink: 动作目录已重置为默认 -> {dst}（原文件备份在 {backup or '无'}）")
-            # 重置后顺手重读一次，让面板立刻反映新状态
-            try:
-                acts = actions.load_actions(str(dst))
-                self.plugin._actions_error = ""
-                self.plugin._actions_stale_hint = ""
-            except Exception as e:
-                acts = []
-                self.plugin._actions_error = str(e)
-                self.plugin._actions_stale_hint = ""
-            return self.json_response({
-                "ok": True,
-                "backup": backup,
-                "actions": len(acts),
-                "note": "已重置为默认动作目录。需**热重载或重启插件**后才生效。",
-            })
-        except Exception as e:
-            logger.error(f"NetherLink: 重置动作目录失败: {e}")
-            return self.error_response("重置动作目录失败: %s" % e)
+            logger.error(f"NetherLink: 面板读取工具列表失败: {e}")
+            return self.error_response("读取工具列表失败")
 
     async def query_players_one(self, server_id: str) -> dict:
         """对**一台**服务器下发 `list` 并整形出一行结果。

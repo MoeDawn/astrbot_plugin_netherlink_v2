@@ -145,8 +145,7 @@ class Settings:
             str(k).strip().lower() for k in self.binding_exempt_players
         }
 
-        # ---- 结构化动作 ----
-        self.actions_file: str = str(config.get("actions_file") or "").strip()
+        # ---- AI 游戏工具 ----
         try:
             ttl = float(config.get("action_confirm_ttl", 120))
         except (TypeError, ValueError):
@@ -165,10 +164,6 @@ class Settings:
         self.prompt_path: Path = self.karma_dir / "prompts.json"
         self.bindings_path: Path = bindings.bindings_path(self.data_dir)
         self.audit_path: Path = audit.audit_path(self.data_dir)
-        self.actions_path: Path = (
-            Path(self.actions_file) if self.actions_file
-            else self.karma_dir / "actions.yaml"
-        )
 
         # ---- 启动诊断（只报一次）----
         self._log_parsed_config()

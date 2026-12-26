@@ -66,7 +66,8 @@ class CommandRunner:
         self.plugin._pending_inspects[req_id] = fut
         if not await self.plugin.transport.send_to_mc(
             {"type": "inspect", "id": req_id, "player": player,
-             "slot": slot, "match": match, "limit": int(limit or 10)},
+             # 整个背包 42 格：默认一次列完，不让 AI 拿到半截清单去猜
+             "slot": slot, "match": match, "limit": int(limit or 50)},
             server_id,
         ):
             self.plugin._pending_inspects.pop(req_id, None)

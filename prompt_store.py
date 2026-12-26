@@ -4,6 +4,7 @@
 * 默认值只有 `defaults.PROMPT_SPECS` 一份。
 * 改动落在 data/plugin_data/netherlink/prompts.json（原子写）。
 * 保存后立即生效：模板表原地刷新、工具描述重装，下一轮对话就读到新文本。
+* 价目表（`item_price_table`）保存时逐行校验，必须有一行「*=数字」。
 """
 
 from __future__ import annotations
@@ -14,19 +15,24 @@ from pathlib import Path
 from astrbot.api import logger
 
 try:
-    from . import defaults
+    from . import defaults, pricing
     from .nl_prompt import _fill_placeholders
 except ImportError:  # 插件以顶层模块方式加载时
     import defaults
+    import pricing
     from nl_prompt import _fill_placeholders
+
+PRICE_TABLE_ID = "item_price_table"
 
 # 面板预览用的示例值
 SAMPLE_VALUES = {
     "server": "生存服", "bot": "ai", "player": "Steve", "text": "大家好",
     "message": "Steve 被苦力怕炸死了", "group": "水群", "sender": "Alex",
     "code": "482913", "qq": "123456", "qq_name": "小明", "ttl": "5 分钟",
-    "cost": 12, "items": "⌜钻石⌝ ×3", "item": "minecraft:diamond",
-    "display_name": "钻石", "delta": 2, "count": 3,
+    "cost": 12, "items": "⌜钻石⌝ ×3",
+    "summary": "获得 ⌜钻石剑⌝ ×1,花费 3 好感", "target": "最近的村庄(1234 -567)",
+    "effect": "夜视", "duration": "10 分钟",
+    "price_table": "价目表(表内以表为准): diamond=3, golden_apple=3, …, *=3",
     "identity": "Steve", "is_admin": "是管理员.", "binding": "",
     "karma_min": -50, "karma_max": 200, "karma_initial": 20,
     "advancement": "获得木头",
@@ -67,6 +73,12 @@ def validate_prompt(spec: dict, text) -> str:
             raise PromptValidationError("tellraw JSON 必须是数组")
         if not all(isinstance(node, (dict, str)) for node in doc):
             raise PromptValidationError("tellraw JSON 数组的每一项必须是对象或字符串")
+    if spec["id"] == PRICE_TABLE_ID:
+        # 价目表坏一行，整张表在运行期都会退回默认——在保存这步就拦下。
+        try:
+            pricing.parse_price_table(clean)
+        except pricing.PriceError as e:
+            raise PromptValidationError(str(e)) from None
     return clean
 
 

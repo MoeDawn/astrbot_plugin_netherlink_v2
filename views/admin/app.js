@@ -1087,90 +1087,35 @@ function renderCommandResult(result) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 结构化动作                                                          */
+/* AI 游戏工具（只读）                                                  */
 /* ------------------------------------------------------------------ */
-
-const ACTIONS_RESET_DIALOG_ID = "actions-reset-dialog";
-
-function openActionsResetConfirm() {
-  setMessage(byId("actions-reset-result"), "", "");
-  openDialog(ACTIONS_RESET_DIALOG_ID);
-}
-
-function closeActionsResetConfirm() {
-  closeDialog(ACTIONS_RESET_DIALOG_ID);
-}
-
-/** 🔴 **`actions/reset` 的唯一调用点**，只挂在确认对话框里的按钮上（理由同迁移）。 */
-async function runActionsResetConfirm() {
-  closeActionsResetConfirm();
-  const msg = byId("actions-reset-result");
-  const buttons = [byId("actions-reset"), byId("actions-reset-confirm")];
-  setBusy(buttons, true);
-  setMessage(msg, "重置中…", "busy");
-  try {
-    const result = await bridge.apiPost("actions/reset", {});
-    const n = (result && result.actions) || 0;
-    const line =
-      (result && result.note ? result.note + " " : "") +
-      "已重置，默认目录里有 " + n + " 个动作。" +
-      (result && result.backup
-        ? " 原文件备份在 " + result.backup
-        : " （原先没有文件，未产生备份）");
-    setMessage(msg, line, "ok");
-    toast("动作目录已重置");
-  } catch (error) {
-    setMessage(msg, "重置失败：" + errorText(error), "error");
-  } finally {
-    setBusy(buttons, false);
-  }
-  await loadActions();
-}
 
 async function loadActions() {
   const body = byId("actions-body");
   const errBox = byId("actions-error");
-  const staleBox = byId("actions-stale");
+  const warnBox = byId("actions-stale");
   try {
     const data = await bridge.apiGet("actions");
     errBox.hidden = true;
-    staleBox.hidden = true;
-    if (!data.enabled) {
-      emptyRow(body, 6, "结构化动作层已关闭（enable_actions = false）。");
-      byId("actions-path").textContent = "";
-      return;
-    }
-    // 目录错误必须显眼：它会导致一个动作都不注册，症状是「AI 说没这个工具」。
+    // 注册错误必须显眼：它的症状是「AI 说没这个工具」，与「没开」长得一样。
     if (data.error) {
       errBox.hidden = false;
-      errBox.textContent = "动作目录读不出来，本次一个动作都没注册：" + data.error;
+      errBox.textContent = "工具没有注册上，AI 调不到它们：" + data.error;
     }
-    // 旧目录能正常解析并注册工具——是提示，不是故障。
-    if (data.stale_hint) {
-      staleBox.hidden = false;
-      staleBox.textContent = "动作目录提示：" + data.stale_hint;
+    const tools = data.tools || [];
+    const off = tools.filter((t) => !t.registered).map((t) => t.name);
+    warnBox.hidden = !off.length;
+    if (off.length) {
+      warnBox.textContent = data.enabled
+        ? "这些工具没有注册上，AI 调不到它们：" + off.join("、") + "。请热重载或重启插件。"
+        : "定价工具已关闭（enable_actions = false）：" + off.join("、") +
+          " 没有注册，物品、送礼、效果、传送不再有确认卡，也不按价目表收费。";
     }
-    // 版本号要摆出来：用户问「某工具不是支持某某吗」时，主因常是插件或目录没升级。
-    const verBits = [];
-    if (data.plugin_version) {
-      verBits.push("插件 v" + data.plugin_version);
-    }
-    if (data.dir_version) {
-      let dirBit = "目录 version " + data.dir_version;
-      if (data.want_version && data.dir_version < data.want_version) {
-        dirBit += "，⚠️ 落后于插件自带的 " + data.want_version +
-          "（新功能看不到，点下面的「重置为默认目录」）";
-      }
-      verBits.push(dirBit);
-    }
-    byId("actions-path").textContent =
-      "目录：" + (data.path || "(未配置)") +
-      (verBits.length ? "　|　" + verBits.join("　|　") : "");
-    renderActions(data.actions || []);
+    renderActions(tools);
   } catch (error) {
     emptyRow(body, 6, "读取失败", "error");
     errBox.hidden = true;
-    staleBox.hidden = true;
+    warnBox.hidden = true;
     setMessage(byId("actions-msg"), errorText(error), "error");
   }
 }
@@ -1178,19 +1123,25 @@ async function loadActions() {
 function renderActions(rows) {
   const body = byId("actions-body");
   if (!rows.length) {
-    emptyRow(body, 6, "目录里没有动作。");
+    emptyRow(body, 6, "没有工具。");
     return;
   }
   body.replaceChildren();
-  for (const a of rows) {
+  for (const t of rows) {
     const tr = document.createElement("tr");
-    tr.appendChild(cell(a.name || "-", "mono"));
-    tr.appendChild(cell(a.desc || a.label || "-", "cell--wrap"));
-    tr.appendChild(cell(a.confirm ? "需要" : "直接执行"));
-    tr.appendChild(cell(a.pricing || "none", "mono"));
-    tr.appendChild(cell((a.steps || []).join(" → ") || "-", "mono cell--wrap"));
+    tr.appendChild(cell(t.name || "-", "mono"));
+    const use = document.createElement("td");
+    use.className = "cell--wrap";
+    use.appendChild(el("div", "", t.label || "-"));
+    if (t.desc) {
+      use.appendChild(el("div", "hint", t.desc));
+    }
+    tr.appendChild(use);
+    tr.appendChild(cell(t.pricing || "-", "cell--wrap"));
+    tr.appendChild(cell(t.confirm || "-"));
+    tr.appendChild(cell(t.registered ? "已注册" : "未注册"));
     const td = document.createElement("td");
-    const params = a.params || [];
+    const params = t.params || [];
     if (!params.length) {
       td.textContent = "-";
     } else {
@@ -1198,8 +1149,7 @@ function renderActions(rows) {
         td.appendChild(el(
           "div",
           "mono cell--wrap",
-          (p.required ? "* " : "  ") + p.name + " : " + p.type +
-            (p.desc ? " — " + p.desc : ""),
+          (p.required ? "* " : "  ") + p.name + " : " + p.type,
         ));
       }
     }
@@ -1212,7 +1162,7 @@ function renderActions(rows) {
 /* 文案（提示词与消息模板）                                            */
 /* ------------------------------------------------------------------ */
 
-const PROMPTS_INTRO = "提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。";
+const PROMPTS_INTRO = "提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。物品价目表在「价目表」分组里。";
 
 function applyPromptItems(items, groups) {
   const p = state.prompts;
@@ -1538,10 +1488,6 @@ function bindConfirmControls() {
   byId("bindings-migrate").addEventListener("click", openMigrateConfirm);
   byId("bindings-migrate-cancel").addEventListener("click", closeMigrateConfirm);
   byId("bindings-migrate-confirm").addEventListener("click", runMigrateConfirm);
-
-  byId("actions-reset").addEventListener("click", openActionsResetConfirm);
-  byId("actions-reset-dialog-cancel").addEventListener("click", closeActionsResetConfirm);
-  byId("actions-reset-confirm").addEventListener("click", runActionsResetConfirm);
 
   byId("prompts-reset-all").addEventListener("click", openPromptsResetConfirm);
   byId("prompts-reset-cancel").addEventListener("click", closePromptsResetConfirm);

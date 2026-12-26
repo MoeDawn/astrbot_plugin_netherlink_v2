@@ -335,65 +335,57 @@ def quick_commands_view(entries) -> list:
         out.append({"index": len(out), "name": name, "cmd": cmd, "server": server})
     return out
 
-def actions_view(actions: list, enabled: bool, path: str,
-                 error: str = "", plugin_version: str = "",
-                 dir_version: int = 0, want_version: int = 0,
-                 stale_hint: str = "") -> dict:
-    """结构化动作列表 → 面板展示用。
 
-    🔴 **为什么要把 `error` 也带上**：目录有坏条目时 `actions.register_tools`
-    会**一个动作都不注册**（宁可全不注册，也不要半套规则）。症状是
-    「AI 说没有这个工具」——与「压根没配」长得一样，**静默**。
-    2026-10-11 真机就栽在这：用户机器上落地的 `actions.yaml` 是旧版（缺 `apply`），
-    新的校验把它判成坏条目 ⇒ `give_item` / `swap_items` 全没注册，
-    而界面上什么都看不见。所以**错误必须显示在面板上**。
+def _type_label(value) -> str:
+    """参数类型的展示：`["integer", "string"]` → `integer|string`。"""
+    if isinstance(value, list):
+        return "|".join(str(v) for v in value)
+    return str(value or "string")
 
-    ⚠️ 参数逐个归一：面板是 JSON 接口，`Action` 是 dataclass，直接塞对象
-    `json_response` 序列化不了（同 `diagnostics_view` 对 set 的处理）。
-    ⚠️ `steps` 展示的是 `apply` 里声明的 op 序列（给人看的），不是展开结果
-    —— 展开要具体参数值，面板没有。
 
-    🔴 **为什么要显示两个版本号**（2026-10-16 真机）：用户问 AI「teleport_to
-    不是能跨维度吗」，AI 答「工具说明里写的就是只在当前维度内」—— 主因是
-    **插件没升级**，跑的仍是老目录，而面板上当时看不出是哪一版。两个数字一起摆：
-      · `plugin_version` —— 装的是哪个 zip（`metadata.yaml` 的 version）
-      · `dir_version` —— 用户目录的 `version`（目录格式的语义版本）
-      · `want_version` —— 插件自带的版本；`dir_version < want_version` 时面板告警
-    前者答「我升级成功没有」，后两者答「我该不该点『重置为默认目录』」。
+def first_line(text) -> str:
+    """文案的第一句非空行（面板上「用途」那一列）。"""
+    for line in str(text or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def actions_view(specs, registered: dict, enabled: bool, error: str = "",
+                 descs: dict = None) -> dict:
+    """AI 游戏工具列表 → 面板展示用（只读）。
+
+    工具是代码里声明好的（`mc_tools.tool_specs()`），面板只负责摆出来：名字、
+    用途、怎么收费、有没有确认卡、现在有没有注册上。说明文字与价目表在「文案」页改。
+    `descs` 是 `{工具名: 文案页里的描述}`，取第一行当用途——管理员改了说明，这里跟着变。
+
+    🔴 **为什么要把 `error` 也带上**：注册失败时 AI 会说「没有这个工具」，与
+    「没开」长得一样 —— 只记一条 ERROR 的话，面板上什么都看不见（2026-10-11 真机教训）。
     """
+    registered = registered or {}
+    descs = descs or {}
     out = []
-    for a in actions or ():
-        params = []
-        for pname, spec in (getattr(a, "params", None) or {}).items():
-            if not isinstance(spec, dict):
-                continue
-            params.append({
-                "name": str(pname),
-                "type": str(spec.get("type") or "str"),
-                "required": bool(spec.get("required")) and "default" not in spec,
-                "desc": str(spec.get("desc") or ""),
-            })
-        rules = getattr(a, "apply", None) or []
-        card = getattr(a, "card", None) or {}
+    for spec in specs or ():
+        schema = getattr(spec, "params", None) or {}
+        props = schema.get("properties") or {}
+        required = set(schema.get("required") or ())
+        params = [{
+            "name": str(pname),
+            "type": _type_label(pdef.get("type")),
+            "required": pname in required,
+        } for pname, pdef in props.items() if isinstance(pdef, dict)]
         out.append({
-            "name": str(getattr(a, "name", "")),
-            "label": str(getattr(a, "label", "")),
-            "desc": str(getattr(a, "desc", "") or "").strip(),
-            "confirm": bool(getattr(a, "confirm", False)),
-            "pricing": str((getattr(a, "karma", None) or {}).get("model") or "none"),
+            "name": str(spec.name),
+            "label": str(spec.label),
+            "desc": first_line(descs.get(spec.name)),
+            "pricing": str(spec.pricing),
+            "confirm": str(spec.confirm),
+            "registered": spec.name in registered,
             "params": params,
-            "steps": [str(r.get("op")) for r in rules if isinstance(r, dict)],
-            "card_title": str(card.get("title") or ""),
         })
     return {
         "enabled": bool(enabled),
-        "path": str(path or ""),
         "error": str(error or ""),
-        # 旧目录是**提示**不是故障：旧目录能正常解析、注册的是旧工具。
-        # 面板用黄色/次要色显示，不要跟红色错误块混在一起。
-        "stale_hint": str(stale_hint or ""),
-        "actions": out,
-        "plugin_version": str(plugin_version or ""),
-        "dir_version": int(dir_version or 0),
-        "want_version": int(want_version or 0),
+        "tools": out,
+        "registered": sorted(registered),
     }

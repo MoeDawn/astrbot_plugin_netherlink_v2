@@ -8,7 +8,8 @@
     1. 启动 WebSocket 服务端，接收 MC 端连入（token 鉴权；重连由 MC 端负责）
     2. 绑定群 QQ 消息 -> 渲染后下发 MC 广播
     3. MC 事件 -> 按模板推群；bot_chat 走 AstrBot 原生平台管线
-    4. 注册 LLM 工具 mc_command / mc_karma（不做权限判断，只执行与计价）
+    4. 注册内置 LLM 工具：给物品、送礼、药水效果、传送由插件定价并发确认卡；
+       mc_inspect / mc_command / mc_karma 直接执行（不做权限判断）
 """
 
 from __future__ import annotations
@@ -41,8 +42,7 @@ PANEL_AVAILABLE = (
 )
 
 try:
-    from . import action_tools
-    from . import actions
+    from . import action_flow
     from . import audit
     from . import binding_flow
     from . import bindings
@@ -53,7 +53,6 @@ try:
     from .settings import (
         DEFAULT_SERVER_DISPLAY,
         GAME_PLATFORM_ID,
-        MC_REPLY_MAX_LEN,
         PLUGIN_NAME,
         Settings,
     )
@@ -80,8 +79,7 @@ try:
         render_karma_rules,
     )
 except ImportError:  # 插件以顶层模块方式加载时
-    import action_tools
-    import actions
+    import action_flow
     import audit
     import binding_flow
     import bindings
@@ -92,7 +90,6 @@ except ImportError:  # 插件以顶层模块方式加载时
     from settings import (
         DEFAULT_SERVER_DISPLAY,
         GAME_PLATFORM_ID,
-        MC_REPLY_MAX_LEN,
         PLUGIN_NAME,
         Settings,
     )
@@ -149,7 +146,6 @@ class NetherLinkPlugin(Star):
         self.karma_max = self.settings.karma_max
         self.karma_initial = self.settings.karma_initial
         self.action_confirm_ttl = self.settings.action_confirm_ttl
-        self.actions_file = self.settings.actions_file
         self._karma_dir = self.settings.karma_dir
         self._audit_path = self.settings.audit_path
 
@@ -166,10 +162,10 @@ class NetherLinkPlugin(Star):
         self._pending_inspects: dict = {}
         self._pending_snapshots: dict = {}
         self._pending_actions: dict = {}
-        self._action_token_seq: int = actions.TOKEN_BASE - 1
-        self._action_tool_names: set = set()
-        self._actions_error: str = ""
-        self._actions_stale_hint: str = ""
+        # 确认卡 token 单调递增、从 TOKEN_BASE 起（与快捷指令的审计 id 不混）
+        self._action_token_seq: int = action_flow.TOKEN_BASE - 1
+        self._action_tools: dict = {}       # 已注册的工具对象 {名字: 工具}
+        self._tools_error: str = ""         # 工具注册失败的原因（面板显示）
         self._qq_umo_seen: str = ""
 
         # ---- 服务 ----
@@ -191,8 +187,8 @@ class NetherLinkPlugin(Star):
 
         # ---- 启动 ----
         self._warn_startup_config()
+        self._warn_legacy_action_dir()
         self._ws_task = asyncio.create_task(self.ws.start())
-        self._apply_configured_tool_descs()
         self.actions.register_tools()
         self.platform = GamePlatform(self)
         self.platform.init()
@@ -232,47 +228,28 @@ class NetherLinkPlugin(Star):
         except Exception as e:
             logger.warning(f"NetherLink: 迁移探测失败（忽略）: {e}")
 
-    # ------------------------------------------------------------------
-    # 工具描述回填
-    # ------------------------------------------------------------------
-    def _apply_configured_tool_descs(self) -> None:
-        if self.context is None:
-            return
+    def _warn_legacy_action_dir(self) -> None:
+        """旧版的动作目录（YAML）已不再读取：文件在就提示一次，不删用户的文件。"""
         try:
-            mgr = self.context.get_llm_tool_manager()
-            get = self.prompts.get
-            targets = [
-                ("mc_command", get("mc_command_tool_desc"),
-                 {"cmd": get("mc_command_cmd_param_desc"),
-                  "cost": get("mc_command_cost_param_desc"),
-                  "server": get("mc_command_server_param_desc")}),
-                ("mc_karma", get("karma_tool_desc"),
-                 {"delta": get("mc_karma_delta_param_desc")}),
-            ]
-            for name, desc, param_descs in targets:
-                tool = mgr.get_func(name)
-                if tool is None:
-                    logger.warning(
-                        f"NetherLink: 未找到已注册的工具 {name}，"
-                        f"配置的工具描述未生效"
-                    )
-                    continue
-                if desc:
-                    tool.description = desc
-                params = getattr(tool, "parameters", None)
-                props = (params or {}).get("properties") if isinstance(params, dict) else None
-                if props:
-                    for pname, ptext in param_descs.items():
-                        if ptext and pname in props and isinstance(props[pname], dict):
-                            props[pname]["description"] = ptext
-        except Exception as e:
-            logger.warning(f"NetherLink: 覆盖工具描述失败（使用默认描述）: {e}")
+            legacy = self.settings.karma_dir / "actions.yaml"
+            if legacy.is_file():
+                logger.info(
+                    f"NetherLink: 动作已改为内置工具，{legacy} 不再生效，可以手动删除"
+                )
+        except Exception:
+            pass
 
+    # ------------------------------------------------------------------
+    # 文案变动后的刷新
+    # ------------------------------------------------------------------
     def _refresh_prompt_outputs(self) -> None:
-        """文案变动后刷新派生处：模板表原地更新（引用不变），工具描述重装。"""
+        """文案变动后刷新派生处：模板表原地更新（引用不变），工具说明重装。"""
         self.settings.templates.clear()
         self.settings.templates.update(self.prompts.templates())
-        self._apply_configured_tool_descs()
+        try:
+            self.actions.refresh_tool_texts()
+        except Exception as e:
+            logger.warning(f"NetherLink: 文案变更后刷新工具说明失败: {e}")
 
     # ------------------------------------------------------------------
     # 服务器清单 / 目标解析
@@ -838,141 +815,6 @@ class NetherLinkPlugin(Star):
             return None
         return {"player": player, "server_id": server_id}
 
-    async def _run_game_command(self, ctx_game: dict, cmd: str, cost) -> str:
-        out = await self.commands.exec_command_for(
-            initiator=ctx_game["player"],
-            cmd=str(cmd or "").strip().lstrip("/"),
-            source="game", cost=cost,
-            server_id=ctx_game["server_id"],
-        )
-        return out[:MC_REPLY_MAX_LEN] if out else out
-
-    @filter.llm_tool(name="inspect_items")
-    async def inspect_items(self, event, player: str, slot: str = "",
-                            match: str = "", limit: int = 10,
-                            server: str = "") -> str:
-        """查玩家背包里有什么.不确定就先查,不要猜.
-
-        只读:不改物品,不消耗好感.改/换/收他的东西之前(trade_item),不确定他身上那件是什么就先调它.
-        返回每件物品的槽位,显示名,物品 ID,数量,附魔/属性/说明.
-        player 必填;slot 与 match 至少给一个,都不给会扫全身并只列前 limit 件.
-        match 用英文:服务器语言是英文,物品名返回 Netherite Helmet 这类英文名,玩家说中文名时按对应的英文 ID 片段搜.
-
-        Args:
-            player(string): 要查谁的游戏 ID
-            slot(string): 只看某个槽位,如 weapon.mainhand / armor.head / hotbar.3 / inventory.13;写 inventory = 整个主背包.留空 = 扫全身与背包
-            match(string): 物品 ID 或英文名字的片段,如 sword / diamond / nether_star.留空 = 不限名字
-            limit(number): 最多返回几件,默认 10
-            server(string): 查哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略
-        """
-        try:
-            server_id = str(server or "").strip()
-            if server_id:
-                resolved = self._resolve_target_server(server_id)
-                if not resolved:
-                    online = self._online_servers()
-                    names = "、".join(
-                        f"{d}（{s}）" for s, d in online
-                    ) or "（当前无在线服务器）"
-                    return f"没有名为「{server}」的服务器在线。在线的是：{names}"
-                server_id = resolved
-            else:
-                ident = self._game_identity_from(event) if event is not None else None
-                server_id = str((ident or {}).get("server_id") or "")
-                if not server_id and len(self._online_servers()) > 1:
-                    online = self._online_servers()
-                    names = "、".join(
-                        f"{d}（上报名: {s}）" for s, d in online
-                    )
-                    return (
-                        f"当前有 {len(online)} 台 MC 服务器在线，必须用 server 参数"
-                        f"指明查哪一台（填上报名或显示名都可）。在线的是：{names}"
-                    )
-            if not str(player or "").strip():
-                return "参数有误：必须给 player。"
-            if not str(slot or "").strip() and not str(match or "").strip():
-                return (
-                    "参数有误：slot 与 match 至少给一个 —— 要不全扫一遍会很啰嗦。"
-                )
-            return await self.commands.inspect_items(
-                str(player).strip(), str(slot or "").strip(),
-                str(match or "").strip(), int(limit or 10), server_id,
-            )
-        except Exception as e:
-            logger.error(f"NetherLink: inspect_items 失败: {e}")
-            return f"查询出错：{e}"
-
-    @filter.llm_tool(name="mc_command")
-    async def mc_command(self, event, cmd: str, cost: int, server: str = "") -> str:
-        """在 Minecraft 服务器上以控制台身份执行一条指令
-
-        Args:
-            cmd(string): 完整的 Minecraft 指令,不带开头的斜杠(如 list).仅在无对应动作工具时手写
-            cost(number): 你为本次执行报出的好感消耗(纯查询类指令传 0)
-            server(string): 指令发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略
-        """
-        try:
-            ctx_game = self._game_identity_from(event)
-            if ctx_game is not None:
-                return await self._run_game_command(ctx_game, cmd, cost)
-            qq = str(event.get_sender_id() or "")
-            identity = str(event.get_sender_name() or qq)
-            target = self._resolve_target_server(server)
-            if server and not target:
-                online = self._online_servers()
-                names = "、".join(
-                    f"{d}（{s}）" for s, d in online
-                ) or "（当前无在线服务器）"
-                return f"没有名为「{server}」的服务器在线。在线的是：{names}"
-            if not server and len(self._online_servers()) > 1:
-                online = self._online_servers()
-                names = "、".join(
-                    f"{d}（上报名: {s}）" for s, d in online
-                )
-                return (
-                    f"当前有 {len(online)} 台 MC 服务器在线，必须用 server 参数"
-                    f"指明发往哪一台（填上报名或显示名都可）。在线的是：{names}"
-                )
-            out = await self.commands.exec_command_for(
-                initiator=identity, cmd=cmd, source="qq", qq=qq,
-                cost=cost, server_id=target,
-            )
-            return out[:MC_REPLY_MAX_LEN] if out else out
-        except Exception as e:
-            logger.error(f"NetherLink: mc_command 执行失败: {e}")
-            return f"执行出错: {e}"
-
-    @filter.llm_tool(name="mc_karma")
-    async def mc_karma(self, event, delta: int) -> str:
-        """查询或增减当前对话发起者的好感度(不能指定其他玩家).
-        delta 为 0 只查询,正数增加,负数扣除.增减依据见好感度规则.
-
-        Args:
-            delta(number): 好感变化量,正增负减;只查询时传 0"""
-        try:
-            ctx_game = self._game_identity_from(event)
-            if ctx_game is not None:
-                key = self.karma.identity_key("game", ctx_game["player"], "")
-                origin = "游戏内对话"
-            else:
-                qq = str(event.get_sender_id() or "")
-                key = self.karma.identity_key(
-                    "qq", str(event.get_sender_name() or qq), qq
-                )
-                origin = "QQ 对话"
-            if not int(delta or 0):
-                return (
-                    f"[{key}] 当前好感值：{self.karma.get(key)}"
-                    f"（范围 {self.karma_min}~{self.karma_max}）。"
-                )
-            old, new = await self.karma.add(
-                key, int(delta), origin=origin
-            )
-            return f"[{key}] 好感值 {old} → {new}（本次 {int(delta):+d}）。"
-        except Exception as e:
-            logger.error(f"NetherLink: mc_karma 执行失败: {e}")
-            return f"执行出错: {e}"
-
     def _qq_is_admin(self, event) -> bool:
         try:
             if event.is_admin():
@@ -1022,8 +864,7 @@ class NetherLinkPlugin(Star):
             ("bindings/rebind", self.panel.api_bindings_rebind, ["POST"], "改绑"),
             ("bindings/unbind", self.panel.api_bindings_unbind, ["POST"], "解绑"),
             ("bindings/migrate", self.panel.api_bindings_migrate, ["POST"], "迁移好感"),
-            ("actions", self.panel.api_actions, ["GET"], "结构化动作列表"),
-            ("actions/reset", self.panel.api_actions_reset, ["POST"], "重置动作目录"),
+            ("actions", self.panel.api_actions, ["GET"], "AI 游戏工具列表"),
             ("commands", self.panel.api_commands, ["GET"], "快捷指令"),
             ("commands/run", self.panel.api_commands_run, ["POST"], "执行快捷指令"),
             ("prompts", self.panel.api_prompts, ["GET"], "文案列表"),

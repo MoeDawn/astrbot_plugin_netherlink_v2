@@ -71,7 +71,7 @@ class GamePlatform:
         """
         if self.plugin.context is None:
             # 无上下文（测试替身、或框架尚未注入）时不存在平台管理器，
-            # 也没有可写的配置——静默跳过。口径与 _apply_configured_tool_descs
+            # 也没有可写的配置——静默跳过。口径与 ActionFlow.register_tools
             # 一致：这不是错误，刷一条 warning 只会污染日志。
             return
         try:

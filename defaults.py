@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """提示词与消息模板的默认值与元数据。
 
-面板「文案」页管理的 26 条文本（10 条提示词 + 16 条消息模板）在这里且只在这里有默认值，
+面板「文案」页管理的 37 条文本（17 条提示词 + 20 条消息模板）在这里且只在这里有默认值，
 `prompt_store.PromptStore` 读它铺底、校验与恢复默认都按 `PROMPT_SPECS` 走。
+
+AI 不出任何价格：工具说明里没有公式，价目表是单独一条文本（`item_price_table`），
+渲染进 `mc_trade` 的描述里。
 """
 
 # ---- 提示词 ----
@@ -14,47 +17,146 @@ DEFAULT_KARMA_RULES = """\
 对话带来的好感变化每次不超过 2."""
 
 # mc_command 的工具描述。拒绝类必须在 AI 决定用不用工具之前就被看到，所以留在描述里；
-# 怎么报价放进 cost 参数说明。
-DEFAULT_MC_COMMAND_TOOL_DESC = "在 Minecraft 服务器上以控制台身份执行一条指令"
+# 怎么收费放进 cost 参数说明（三行）。
+DEFAULT_MC_COMMAND_TOOL_DESC = """\
+在 Minecraft 服务器上以控制台身份执行一条指令.给物品、改物品、药水效果、传送用专用工具,这里只做其余的事(时间/天气/游戏规则/消息等).
+永远拒绝:清空或重置成就进度;召唤末影龙/凋零等影响服务器的高危指令;破坏他人建筑/清空区域/封禁他人;刷怪笼/原版无法获得的方块/刷怪蛋(玩家头颅除外).遇到这类请求直接说明原因,不要调用本工具."""
 
-DEFAULT_MC_COMMAND_COST_PARAM_DESC = '''\
-好感消耗,只回一个整数 T.永远拒绝:清空或重置成就进度;召唤末影龙/凋零等影响服务器的高危指令;破坏他人建筑/清空区域/封禁他人;刷怪笼/原版无法获得的方块/刷怪蛋(玩家头颅除外)一律不给.遇到这类请求直接说明原因,不要调用本工具.
-计算:
-- R=当前好感(以插件返回为准).C>R 时按好感不足拒绝,不扣费.
-- C=类别费用;链式指令取各子效果之和,免费项不重复计.
-- D=位移费用:三维欧氏距离向上取整(仅水平移动按水平距离);相对坐标转绝对;缺起点用发起者位置,缺终点用目标位置;无法确定时取同类最低价,仍归不了类则拒绝.
-- W=跨维度费用:起终点维度不同为 10(overworld/nether/the_end;/transfer 不计),否则 0.
-- L=等级超标:以原版上限 U 为基准,有数值等级时 L=max(0,实际-U);无数值等级时每超 20% 记 1 级(向上取整);U 不适用按严重超标.
-- I=无法破坏:有则为 1,否则 0;附加费用 20I(单独附加就是 20).
-- Z=好感折扣:min(R×0.1, 8).C-Z<=5 时 T=C,否则 T=C-Z.
-分类:
-- 免费:list/time/seed 等查询;transfer <域名> [端口] [玩家id](地址见服务器公告).
-- 固定价:自己 tp 到别人附近 0;把别人 tp 到自己附近 1;3 铁锭 1;钻石/金苹果 3;踢出玩家 3;龙蛋/下界之星/鞘翅 20.
-- 定位传送(死亡点/固定坐标):D>0 且不足 1000 按 1 计,C=ceil(D/1000)+10W;村庄/樱花林等需定位的有价值地点 15 起.
-- 超规格(原版无法获得但不危害,如超附魔上限、指定数值生物):C=10+5L+20I.
-- 严重超标(L>=6 或实际>=2U):拒绝执行,告知只能用物品换,只收回响碎片/附魔金苹果/唱片/绿宝石原矿;这些物品不给玩家,数量取 L-4 或 U×5,收 20;C=20+5L+20I;不接受其它以物换物.
-- 完全超标(结果超过 10L 或 3U):拒绝并说明原因.
-- 趣味(无害取乐/给本人普通物品):同类按同类收费,无参照最低 1;可能破坏秩序则拒绝.
-- 好感不足(C>R):拒绝并隐晦说明原因.
-走 fill_item/trade_item 的动作不必报价:表内物品由插件查表,表外物品按该动作说明报价.'''
+DEFAULT_MC_COMMAND_COST_PARAM_DESC = """\
+好感消耗,只回一个整数:查询类(list/time/seed 等)0;时间/天气/游戏规则等无害改动 1;给玩家额外好处(经验/召唤生物等)3 起,拿不准取 3.玩家已经交出东西就填 0.好感不够时插件会拒绝并告诉你."""
 
 DEFAULT_KARMA_DELTA_PARAM_DESC = "好感变化量,正增负减;只查询时传 0"
 
 DEFAULT_MC_COMMAND_CMD_PARAM_DESC = '''\
-完整的 Minecraft 指令,不带开头的斜杠(如 list).仅在无对应动作工具时手写.
+完整的 Minecraft 指令,不带开头的斜杠(如 list).仅在无对应专用工具时手写.
 - 物品组件写在方括号内,用 = 连接:diamond_sword[custom_name={text:"绝影",color:"red"}]
 - 名字/说明带颜色或样式时必须写成组件对象 {text:"...",color:"..."},不要给 JSON 套引号(会静默变成字面量)
 - 附魔直接写 {附魔id:等级},不嵌套 levels:enchantments={"minecraft:sharpness":5}
-- 查实体装备用 inspect_items;改玩家已有物品优先用 trade_item,不要用 item replace(会丢原有组件)'''
+- 查玩家物品用 mc_inspect;改玩家已有物品用 mc_trade,不要用 item replace(会丢原有组件)'''
 
-# 只有 QQ 侧有 server 参数（游戏侧来源由连接唯一确定，没有让 AI 选的余地）
-DEFAULT_MC_COMMAND_SERVER_PARAM_DESC = (
-    "决定指令发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略"
+# 所有带 server 参数的工具共用
+DEFAULT_SERVER_PARAM_DESC = (
+    "发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填"
 )
 
 DEFAULT_KARMA_TOOL_DESC = """\
 查询或增减当前对话发起者的好感度(不能指定其他玩家).
 delta 为 0 只查询,正数增加,负数扣除.增减依据见好感度规则."""
+
+DEFAULT_MC_TRADE_TOOL_DESC = """\
+给玩家物品、交换物品、修改玩家身上的物品(改名/附魔/属性/说明),都用它.玩家送礼用 mc_gift.
+价格由插件按价目表算,你不用算.玩家白拿东西要花他的好感;让他交材料可以抵扣.好感不够时工具会告诉你,你可以改收材料或拒绝.
+调用后只发一张私聊确认卡,此刻什么都没发生;玩家点了才执行,不要说"已经给你了".
+例:"给我一把钻石剑";"用 8 个绿宝石换一颗海洋之心".
+{price_table}"""
+
+DEFAULT_MC_GIFT_TOOL_DESC = """\
+玩家要把东西送给你时使用.先按下面的标准判断是礼物还是垃圾,再填 decision:
+- 礼物(填 accept):花了心思或本身有价值,如稀有物、打到的战利品、有纪念意义的东西.
+- 垃圾(填 reject):随手可得的(泥土,石头,沙子,圆石),或刷怪塔、机器能量产的成组物品(铁锭,火药,花).成组倾倒一律 reject.
+accept 先用 mc_inspect 查到槽位,items 每项填 slot、count、display_name;reject 只填 display_name 和 count.
+accept 会发一张私聊确认卡,玩家点了才收,收下后他的好感 +1;reject 立刻生效,不动他的东西,好感不变.两种都会在公屏播报.
+判断完回一句话就好,不要再调别的工具."""
+
+DEFAULT_MC_EFFECT_TOOL_DESC = """\
+给玩家药水效果.价格由插件算:发光最便宜,抗性提升最贵,等级越高、时间越长越贵.
+清除效果、或常用效果列表之外的,用 mc_command.调用后只发一张私聊确认卡,玩家点了才生效."""
+
+DEFAULT_MC_TELEPORT_TOOL_DESC = """\
+把玩家传送到一个地点:指定坐标,或最近的某种结构/群系(如村庄、要塞、樱花林).价格由插件按距离算.
+传送到其他玩家身边、回死亡点,请玩家用本地菜单,本工具不做.
+调用后只发一张私聊确认卡,上面写着坐标和花费;玩家点了才传送."""
+
+DEFAULT_MC_TELEPORT_PLACE_DESC = """\
+地点三选一,只填一种:
+- structure:最近的某种结构,填 ID 或 #标签.常用:#minecraft:village 村庄, minecraft:stronghold 要塞, minecraft:ancient_city 远古城市, minecraft:trial_chambers 试炼密室, minecraft:mansion 林地府邸, minecraft:monument 海底神殿, minecraft:pillager_outpost 掠夺者前哨站, minecraft:shipwreck 沉船, minecraft:ruined_portal 废弃传送门, minecraft:desert_pyramid 沙漠神殿, minecraft:igloo 雪屋, minecraft:swamp_hut 女巫小屋, #minecraft:mineshaft 废弃矿井, minecraft:fortress 下界要塞, minecraft:bastion_remnant 堡垒遗迹, minecraft:end_city 末地城
+- biome:最近的生物群系,填 ID.常用:minecraft:cherry_grove 樱花林, minecraft:mushroom_fields 蘑菇岛, minecraft:jungle 丛林, minecraft:badlands 恶地, minecraft:flower_forest 花森林, minecraft:ice_spikes 冰刺之地, minecraft:deep_dark 深暗之域, minecraft:lush_caves 繁茂洞穴, minecraft:pale_garden 苍白花园
+- x,y,z:玩家给出的坐标,跨维度再填 dimension.
+结构只在玩家当前维度里找,落点自动取地面."""
+
+DEFAULT_MC_INSPECT_TOOL_DESC = """\
+查玩家背包里有什么.只读,不消耗好感.不确定就先查,不要猜.
+返回每件物品的槽位,显示名,物品 ID,数量,附魔/属性/说明.改/换/收他的东西之前(mc_trade、mc_gift),先用它查清槽位."""
+
+# 物品价目表：每行「物品ID=单价」。带 * 的是通配符（按物品 ID 的路径匹配），
+# 精确条目优先、通配符里取最长的；`*=3` 是其余物品的默认价。
+DEFAULT_ITEM_PRICE_TABLE = """\
+# 带星号的是通配符，精确条目优先；*=3 是其余物品的默认价
+*=3
+minecraft:dirt=0
+minecraft:grass_block=0
+minecraft:stone=0
+minecraft:cobblestone=0
+minecraft:deepslate=0
+minecraft:cobbled_deepslate=0
+minecraft:tuff=0
+minecraft:sand=0
+minecraft:gravel=0
+minecraft:netherrack=0
+minecraft:torch=0
+minecraft:stick=0
+minecraft:wheat=0
+minecraft:wheat_seeds=0
+minecraft:bread=0
+minecraft:apple=0
+minecraft:carrot=0
+minecraft:potato=0
+minecraft:beetroot=0
+minecraft:sweet_berries=0
+minecraft:sugar_cane=0
+minecraft:kelp=0
+minecraft:egg=0
+*oak*=0
+*spruce*=0
+*birch*=0
+*jungle*=0
+*acacia*=0
+*dark_oak*=0
+*cherry*=0
+*mangrove*=0
+*bamboo*=0
+*crimson*=0
+*warped*=0
+*_wool=0
+*_leaves=0
+*_sapling=0
+*_flowers=0
+minecraft:coal=1
+minecraft:charcoal=1
+minecraft:iron_ingot=1
+minecraft:copper_ingot=1
+minecraft:raw_iron=1
+minecraft:raw_copper=1
+minecraft:redstone=1
+minecraft:lapis_lazuli=1
+minecraft:amethyst_shard=1
+minecraft:quartz=1
+minecraft:glowstone_dust=1
+minecraft:book=1
+minecraft:paper=1
+minecraft:leather=1
+minecraft:bricks=1
+minecraft:glass=1
+minecraft:obsidian=2
+minecraft:ender_pearl=2
+minecraft:gold_ingot=2
+minecraft:emerald=3
+minecraft:diamond=3
+minecraft:golden_apple=3
+minecraft:netherite_ingot=3
+minecraft:enchanted_golden_apple=3
+minecraft:music_disc_pigstep=3
+minecraft:ancient_debris=5
+minecraft:heart_of_the_sea=5
+minecraft:echo_shard=5
+minecraft:shulker_shell=5
+minecraft:trident=5
+minecraft:wither_skeleton_skull=7
+minecraft:totem_of_undying=7
+minecraft:beacon=20
+minecraft:dragon_egg=20
+minecraft:nether_star=20
+minecraft:elytra=20"""
 
 # 玩家获得成就时发给 AI 的整段提示
 DEFAULT_ADVANCEMENT_PROMPT = """\
@@ -73,7 +175,7 @@ DEFAULT_NETHERLINK_CONTEXT_GAME = """\
 你位于 Minecraft 服务器:{server}
 当前发起者:{identity},{is_admin}{binding}
 玩家消息来自游戏公屏.
-给物品/收礼/换物品/改物品(改名/附魔/属性/说明)/传送用专用动作工具(fill_item、trade_item 等),它们会自己拼指令;动作工具做不了的(时间/天气/游戏规则)再用 mc_command.
+给物品/送礼/换物品/改物品/传送/药水效果用专用工具(mc_trade、mc_gift、mc_teleport、mc_effect),价格由插件算;其余需求(时间/天气/游戏规则)再用 mc_command.
 </netherlink_context>"""
 
 # ---- 消息模板 ----
@@ -100,8 +202,13 @@ DEFAULT_CROSS_DEATH = "§8[{server}]§f {message}"
 DEFAULT_SERVER_ONLINE = "[{server}] 服务器已连接"
 DEFAULT_SERVER_OFFLINE = "[{server}] 服务器已断开"
 
-# 动作完成播报。用 {items}（显示名 × 数量），不要用 {item}——那给的是物品 ID。
-DEFAULT_ACTION_DONE = "{player} 花费 {cost} 好感获得 ⌜{items}⌟"
+# 工具执行完成后的播报（公屏与群里的纯文本）。
+# {items} / {summary} 是显示名 × 数量；公屏那条另发结构化部件，带物品悬停。
+DEFAULT_ACTION_TRADE = "{player} {summary}"
+DEFAULT_ACTION_GIFT_ACCEPT = "{player} 送出了 {items},{bot} 收下了这份心意(好感 +1)"
+DEFAULT_ACTION_GIFT_REJECT = "{player} 送出的 {items} 被婉拒了"
+DEFAULT_ACTION_EFFECT = "{player} 获得效果 {effect},持续 {duration}"
+DEFAULT_ACTION_TELEPORT = "{player} 被传送到了 {target}"
 
 # 机器人游戏内名字的兜底值。
 DEFAULT_BOT_NAME = "ai"
@@ -130,19 +237,19 @@ PROMPT_GROUPS = (
     ("好感度", "每轮对话都注入给 AI"),
     ("身份上下文", "随用户消息临时注入,不进系统提示词"),
     ("工具说明", "AI 看到的工具描述与参数说明"),
+    ("价目表", "物品单价。插件按它定价,AI 不出价"),
     ("成就", "玩家获得成就时发给 AI"),
     ("群推送", "MC 事件推送到 QQ 群的格式"),
     ("游戏内", "下发到 MC 公屏的格式"),
     ("跨服", "服务器之间转发的格式"),
     ("绑定", "QQ 与游戏账号绑定相关"),
-    ("动作", "结构化动作完成后的播报"),
+    ("动作", "工具执行完成后在公屏和群里的播报"),
 )
 
 _CTX_QQ = "template_netherlink_context_qq"
 _CTX_GAME = "template_netherlink_context_game"
 _CTX_REQUIRED = ("{identity}", "{is_admin}")
 _MC = "mc_command"
-_KARMA = "mc_karma"
 
 PROMPT_SPECS = (
     _spec("karma_rules", "prompt", "好感度", "好感度规则",
@@ -157,20 +264,42 @@ PROMPT_SPECS = (
           DEFAULT_NETHERLINK_CONTEXT_GAME,
           ("{server}",) + _CTX_REQUIRED + ("{binding}",),
           tag="netherlink_context", required=_CTX_REQUIRED),
+    _spec("mc_trade_tool_desc", "prompt", "工具说明", "mc_trade 工具描述",
+          "AI 判断给物品、交换、改物品时该怎么填;{price_table} 会换成价目表",
+          DEFAULT_MC_TRADE_TOOL_DESC, ("{price_table}",),
+          required=("{price_table}",)),
+    _spec("mc_gift_tool_desc", "prompt", "工具说明", "mc_gift 工具描述",
+          "礼物与垃圾的判断标准在这里",
+          DEFAULT_MC_GIFT_TOOL_DESC),
+    _spec("mc_effect_tool_desc", "prompt", "工具说明", "mc_effect 工具描述",
+          "给药水效果时看到的说明",
+          DEFAULT_MC_EFFECT_TOOL_DESC),
+    _spec("mc_teleport_tool_desc", "prompt", "工具说明", "mc_teleport 工具描述",
+          "地点传送时看到的说明;传送到玩家、回死亡点走本地菜单",
+          DEFAULT_MC_TELEPORT_TOOL_DESC),
+    _spec("mc_teleport_place_desc", "prompt", "工具说明", "mc_teleport · structure 参数",
+          "地点怎么填:常用结构与群系的 ID",
+          DEFAULT_MC_TELEPORT_PLACE_DESC),
+    _spec("mc_inspect_tool_desc", "prompt", "工具说明", "mc_inspect 工具描述",
+          "查背包时看到的说明",
+          DEFAULT_MC_INSPECT_TOOL_DESC),
     _spec("mc_command_tool_desc", "prompt", "工具说明", _MC + " 工具描述",
           "AI 判断要不要调用 mc_command 时看到的说明",
           DEFAULT_MC_COMMAND_TOOL_DESC),
     _spec("mc_command_cmd_param_desc", "prompt", "工具说明", _MC + " · cmd 参数",
           "手写指令的格式约束", DEFAULT_MC_COMMAND_CMD_PARAM_DESC),
     _spec("mc_command_cost_param_desc", "prompt", "工具说明", _MC + " · cost 参数",
-          "指令的计价规则与一律拒绝清单",
+          "手写指令的三行收费规则",
           DEFAULT_MC_COMMAND_COST_PARAM_DESC),
-    _spec("mc_command_server_param_desc", "prompt", "工具说明", _MC + " · server 参数",
-          "只有 QQ 侧有这个参数", DEFAULT_MC_COMMAND_SERVER_PARAM_DESC),
-    _spec("karma_tool_desc", "prompt", "工具说明", _KARMA + " 工具描述",
+    _spec("server_param_desc", "prompt", "工具说明", "server 参数（所有工具）",
+          "多台服务器在线时才需要填", DEFAULT_SERVER_PARAM_DESC),
+    _spec("karma_tool_desc", "prompt", "工具说明", "mc_karma 工具描述",
           "AI 判断何时查询与增减好感", DEFAULT_KARMA_TOOL_DESC),
-    _spec("mc_karma_delta_param_desc", "prompt", "工具说明", _KARMA + " · delta 参数",
+    _spec("mc_karma_delta_param_desc", "prompt", "工具说明", "mc_karma · delta 参数",
           "好感变化量怎么填", DEFAULT_KARMA_DELTA_PARAM_DESC),
+    _spec("item_price_table", "prompt", "价目表", "物品价目表",
+          "每行一条 物品ID=单价;带 * 的是通配符,「*=数字」是其余物品的默认价;# 之后是注释",
+          DEFAULT_ITEM_PRICE_TABLE),
     _spec("advancement_prompt", "prompt", "成就", "成就通知提示词",
           "{server} {player} {advancement} 会换成实际值",
           DEFAULT_ADVANCEMENT_PROMPT,
@@ -220,12 +349,27 @@ PROMPT_SPECS = (
           "绑定成功后在群里回一句",
           DEFAULT_BIND_SUCCESS_QQ, ("{player}", "{qq}", "{qq_name}"),
           tkey="bind_success_qq"),
-    _spec("template_action_done", "template", "动作", "动作完成播报",
-          "推群模板,不带颜色码;{items} 是显示名 × 数量,{item} 是物品 ID",
-          DEFAULT_ACTION_DONE,
-          ("{player}", "{cost}", "{items}", "{item}", "{display_name}", "{delta}",
-           "{count}", "{server}"),
-          tkey="action_done"),
+    _spec("template_action_trade", "template", "动作", "交易完成播报",
+          "推群模板;{summary} 是这一单的内容,插件按实际情况拼",
+          DEFAULT_ACTION_TRADE, ("{player}", "{summary}", "{cost}", "{server}"),
+          tkey="action_trade"),
+    _spec("template_action_gift_accept", "template", "动作", "收礼播报",
+          "收下礼物后的播报;{items} 是显示名 × 数量,{bot} 是机器人在游戏里的名字",
+          DEFAULT_ACTION_GIFT_ACCEPT,
+          ("{player}", "{items}", "{bot}", "{server}"), tkey="action_gift_accept"),
+    _spec("template_action_gift_reject", "template", "动作", "婉拒播报",
+          "拒收后的播报;东西不动,好感不变",
+          DEFAULT_ACTION_GIFT_REJECT, ("{player}", "{items}", "{server}"),
+          tkey="action_gift_reject"),
+    _spec("template_action_effect", "template", "动作", "效果完成播报",
+          "{effect} 是效果中文名,{duration} 如「10 分钟」「永久」",
+          DEFAULT_ACTION_EFFECT,
+          ("{player}", "{effect}", "{duration}", "{cost}", "{server}"),
+          tkey="action_effect"),
+    _spec("template_action_teleport", "template", "动作", "传送完成播报",
+          "{target} 如「最近的村庄(1234 -567)」「坐标(100 64 200)」",
+          DEFAULT_ACTION_TELEPORT, ("{player}", "{target}", "{cost}", "{server}"),
+          tkey="action_teleport"),
 )
 
 PROMPT_IDS = tuple(s["id"] for s in PROMPT_SPECS)

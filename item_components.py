@@ -419,6 +419,12 @@ def validate_components(reg: dict, ir, scope: str) -> dict:
                 raise ComponentError("%s 必须是映射" % name)
             spec = TypeSpec("map", key=defn.key, value=defn.value)
             out[name] = _coerce(spec, v, name)
+        if _passthrough(defn):
+            hit = _unsafe_text(out[name])
+            if hit is not None:
+                raise ComponentError(
+                    "%s 的值里有不允许的字符 %r —— 分号与换行一律禁止，"
+                    "控制字符也不行" % (name, hit[:20]))
     return out
 
 
@@ -540,26 +546,74 @@ def _item_schema(item: dict) -> dict:
     }
 
 
+def _passthrough(defn: ComponentDef) -> bool:
+    """值原样交给游戏的组件：映射的值、或列表的元素是任意类型（`kind: any`）。"""
+    if defn.shape == "map":
+        return defn.value is not None and defn.value.kind == "any"
+    if defn.shape == "list":
+        return not defn.item and defn.value is not None and defn.value.kind == "any"
+    return False
+
+
+# 自由格式值里的字符串不许带的字符：分号与换行是「第二条命令」的常见注入载体，
+# 控制字符没有正当用途。其余交给游戏校验（写错了会明着报错）。
+_RE_UNSAFE_TEXT = re.compile("[;\r\n\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _unsafe_text(v):
+    """自由格式值里第一个带危险字符的字符串（键也算）；没有返回 None。
+
+    递归要走遍字符串、列表、映射三种容器——漏掉映射，`tooltip_display: {x: "a;b"}`
+    这种最常见的形式就整个绕过去了。
+    """
+    if isinstance(v, str):
+        return v if _RE_UNSAFE_TEXT.search(v) else None
+    if isinstance(v, dict):
+        v = [part for kv in v.items() for part in kv]
+    if isinstance(v, list):
+        for x in v:
+            hit = _unsafe_text(x)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _component_node(defn: ComponentDef) -> dict:
+    """单个结构化组件的 schema 片段（带说明）。"""
+    node = {"description": defn.desc}
+    if defn.shape == "flag":
+        node.update({"type": "boolean", "enum": [True]})
+    elif defn.shape == "text":
+        node.update(_KIND_SCHEMA["text"])
+    elif defn.shape == "scalar":
+        node.update(_schema_of(defn.value))
+    elif defn.shape == "list":
+        if defn.item:
+            node.update({"type": "array",
+                         "items": _item_schema(defn.item)})
+        else:
+            node.update(_schema_of(TypeSpec("list", of=defn.value)))
+    elif defn.shape == "map":
+        node.update(_schema_of(TypeSpec("map", key=defn.key,
+                                        value=defn.value)))
+    return node
+
+
 def json_schema(reg: dict) -> dict:
-    """把组件注册表转成 AstrBot 工具参数用的 JSON Schema。"""
+    """把组件注册表转成 AstrBot 工具参数用的 JSON Schema（精简版）。
+
+    有固定结构的组件逐字段写进 `properties`；值原样交给游戏的那类只在对象说明里
+    列出名字 —— 它们的写法没有约束可声明，逐个铺开只会让参数表变大。
+    """
     props = {}
+    passthrough = []
     for name, defn in reg.items():
-        node = {"description": defn.desc}
-        if defn.shape == "flag":
-            node.update({"type": "boolean", "enum": [True]})
-        elif defn.shape == "text":
-            node.update(_KIND_SCHEMA["text"])
-        elif defn.shape == "scalar":
-            node.update(_schema_of(defn.value))
-        elif defn.shape == "list":
-            if defn.item:
-                node.update({"type": "array",
-                             "items": _item_schema(defn.item)})
-            else:
-                node.update(_schema_of(TypeSpec("list", of=defn.value)))
-        elif defn.shape == "map":
-            node.update(_schema_of(TypeSpec("map", key=defn.key,
-                                            value=defn.value)))
-        props[name] = node
-    return {"type": "object", "properties": props,
-            "additionalProperties": False, "minProperties": 1}
+        if _passthrough(defn):
+            passthrough.append("%s(%s)" % (name, defn.desc.rstrip("。.")))
+        else:
+            props[name] = _component_node(defn)
+    desc = "键是组件名(不带 minecraft: 前缀)."
+    if passthrough:
+        desc += "下面这些的值原样交给游戏,按游戏里的写法填:" + ",".join(passthrough)
+    return {"type": "object", "description": desc, "properties": props,
+            "additionalProperties": True, "minProperties": 1}
