@@ -1,0 +1,480 @@
+# NetherLink 结构化动作目录(默认值)
+#
+# 插件首次启动时把它复制到 data/plugin_data/netherlink/actions.yaml,
+# 之后只读那一份(升级不覆盖).改完要重启或热重载插件.
+# 格式错时启动会报错,不静默跳过.
+#
+# 用途:AI 只填参数,插件拼命令并校验.实现说明见 docs/structured-actions.md.
+#
+# ---------------------------------------------------------------------------
+# 字段说明
+# ---------------------------------------------------------------------------
+#   name      工具名(AI 看到的就是它).小写字母/数字/下划线,字母开头.
+#             不得与 mc_command / mc_karma 撞名.
+#   label     给人看的名字
+#   desc      工具描述主体(AI 靠它判断该不该用)
+#   params    参数表,每个参数:
+#               type      player | item_id | items | slot_targets | components_ir
+#                         | coord | int | str | duration | bool
+#                         (item_list / slot_list / components 是旧类型,
+#                          代码保留解析,但新动作不要再写)
+#               required  必填(有 default 时不必写)
+#               default   缺省值;写了就不算必填
+#               min/max   仅 int
+#               max_len   仅 str
+#               desc      参数说明(进 JSON Schema,AI 看得到)
+#   template  命令模板,{参数名} 会被替换,不带前导斜杠.
+#   karma     定价,五选一:
+#               none            免费
+#               fixed           写死,另给 cost: <整数>
+#               table_then_ai   表内查表,表外由 AI 按 pricing_rules 报价
+#               param           好感变化取自某参数(消耗恒 0)
+#               signed_price    好感变化取自某个带符号的参数(正=收礼,负=消耗)
+#             pricing_rules 对所有模型都拼进工具描述;table 在 table_then_ai
+#             与 signed_price 下都会拼进描述(后者仅在没填 price 时兜底).
+#             顶层 pricing_common 对所有动作都拼.
+#   confirm   是否先发确认卡(玩家点了才执行)
+#   done      完成播报模板
+#
+# ⚠️ desc / 参数 desc / pricing_rules 是 AI 读的纯文本:一律半角标点,
+#    不用 markdown(不要 ** 加粗、不要反引号),不写解释性铺垫.
+#    改写时规则与数字一条都不能少,只删废话.
+# ---------------------------------------------------------------------------
+
+# ⚠️ 改动过语义时把这个数字 +1.插件拿它跟落盘的旧文件比对,更旧就告警
+#    (这份文件从不覆盖已存在的 —— 那是给人改的).
+#    各版本改了什么见 docs/structured-actions.md.
+version: 13
+
+# 通用计价框架:拼在每个动作自己的 pricing_rules 之后,改这一处
+# 即全局生效.表内物品的查表规则见各动作自己的说明 —— 框架只管表外.
+pricing_common: |-
+  计价框架(算出最终报价 T):
+  - L = 超出原版上限的等级数;附魔/效果按 max(0, 实际等级 - 原版上限) 计.
+  - I = 物品无法破坏为 1,否则 0.
+  - R = 玩家剩余好感(不确定先调 mc_karma 查,别猜).
+  满足任一条直接拒绝,不报价:
+  - L >= 6 或实际等级 >= 原版上限的 2 倍:告知只能以物换物,材料仅认回响碎片/附魔金苹果/唱片/绿宝石原矿,数量为 L-4 或原版上限*5,且 C = 20 + 5L + 20I.
+  - 最终数值超过 10 倍 L 或原版上限的 3 倍:说明原因并拒绝.
+  - C > R:好感不足,不执行不扣费,隐晦告知原因.
+  折扣:Z = min(R * 0.1, 8);C - Z <= 5 时 T = C,否则 T = C - Z.
+  把 T 填进本动作的报价参数(该参数带符号时消耗取负数).
+
+actions:
+  # -------------------------------------------------------------------------
+  # 给玩家物品
+  # -------------------------------------------------------------------------
+  - name: fill_item
+    label: 给玩家物品
+    desc: |-
+      给玩家物品,只消耗好感值,玩家不交出任何东西.
+      玩家要交东西换别的,或要改身上已有的物品,用 trade_item.
+      调用后只发一张私聊确认卡,此刻没给东西也没扣好感,别说"已经给你了".
+      例:"给我一把钻石剑".
+    params:
+      player: {type: player, required: true, desc: 接收者的游戏 ID}
+      server:
+        type: str
+        required: false
+        desc: 动作发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填
+      items:
+        type: items
+        required: true
+        desc: |-
+          要给的物品,数组.每项:id(如 minecraft:diamond_sword),count(默认 1),display_name(给玩家看的中文名,必填,不要填物品 ID),components(可选,对象).
+          例:[{id:"minecraft:diamond_sword",display_name:"钻石剑"}]
+      price:
+        type: int
+        required: false
+        desc: |-
+          好感变化,只会是负数:按计价规则算出 T 后填 -T.
+          表内单件且无组件的物品可不填(按表价算).
+    template: ""
+    done_items_from: [items]
+    apply:
+      - {op: give, from: items}
+    karma:
+      model: signed_price
+      param: price
+      table:
+        minecraft:diamond: 3
+        minecraft:golden_apple: 3
+        minecraft:dragon_egg: 20
+        minecraft:nether_star: 20
+        minecraft:elytra: 20
+        minecraft:netherite_ingot: 3
+        minecraft:enchanted_golden_apple: 3
+        minecraft:music_disc_pigstep: 3
+        minecraft:ancient_debris: 5
+        minecraft:heart_of_the_sea: 5
+      max_cost: 60
+      pricing_rules: |-
+        price 填了以它为准;没填时:
+        - items 只有一件,id 在上面的表里且无组件:按表价乘数量.
+        - 其余按档位:1 = 原版常见易得(木,石,泥土,食物,羊毛);2 = 需挖掘或合成,不算稀有(铁,铜,红石,青金石,书);3 = 稀有或费功夫(金,绿宝石,钻石类装备,下界合金);5 = 需探索或定位(海洋之心,远古残骸,回响碎片);7 = 结构战利品或打 Boss(鞘翅,龙蛋,下界之星,附魔金苹果).拿不准按 3.
+        - 表外带组件且都在原版上限内:档位再 +2~5.
+        - 带组件且超出原版上限(附魔超上限/无法破坏):C = 10 + 5L + 20I.
+    confirm: true
+    card:
+      title: "确认请求"
+      items_label: "获得"
+      confirm_hover: "同意,扣除 {cost} 好感"
+      cancel_hover: "否决,无消耗"
+    done: "{player} 花费 {cost} 好感获得 {items}"
+
+  # -------------------------------------------------------------------------
+  # 交易物品(交出 / 以物换物 / 原地升级 / 原地修改)
+  # -------------------------------------------------------------------------
+  - name: trade_item
+    label: 交易物品
+    desc: |-
+      玩家交出东西,或要改动身上已有的物品时使用.四种情形:
+      只送礼填 take 与正数 price;交东西换新东西填 take 与 items;交材料原地升级填 take,keep 与 components;只原地修改填 keep 与 components.
+      凭空给新东西用 fill_item.
+      slot 必须先用 inspect_items 查到,不要猜.
+      调用后只发一张私聊确认卡,此刻什么都没发生.
+      例:"用 8 个绿宝石换一颗海洋之心".
+    params:
+      player: {type: player, required: true, desc: 玩家游戏 ID}
+      server:
+        type: str
+        required: false
+        desc: 动作发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填
+      take:
+        type: slot_targets
+        required: false
+        desc: |-
+          玩家要交出的东西,数组.每项:slot(如 weapon.mainhand,先用 inspect_items 查到),count(要交几个,默认 1,按查到的数量填),display_name(中文名,可省).
+          例:[{slot:"hotbar.3",count:8,display_name:"绿宝石"}]
+      keep:
+        type: slot_targets
+        required: false
+        desc: |-
+          玩家身上要原地修改的槽位,数组,数量一律 1.
+          可与 take 同时有(交材料升级那件);只改不拿时 take 留空.
+      components:
+        type: components_ir
+        required: false
+        desc: |-
+          对 keep 每一格统一应用的改动,对象.键是组件名(不带 minecraft: 前缀).
+          没写的组件保持原样.enchantments 是整套替换,要保留的附魔必须一起写(先调 inspect_items 查).attribute_modifiers 不要填 id,插件自动生成.
+          例:{"custom_name":{"text":"龙鳞","color":"gold"},"enchantments":{"sharpness":5,"unbreaking":3}}
+      items:
+        type: items
+        required: false
+        desc: 要新给玩家的物品,写法同 fill_item 的 items.纯升级或纯修改时留空.
+      price:
+        type: int
+        required: false
+        desc: |-
+          好感变化.正数只能是 1 或 2(玩家得到好感),只用于纯收礼,此时 keep 与 items 都留空.
+          负数表示玩家消耗好感,绝对值按计价规则算.
+    template: ""
+    done_items_from: [take, keep, items]
+    apply:
+      - {op: check,  from: take}
+      - {op: clear,  from: take}
+      - {op: modify, from: keep, components_from: components}
+      - {op: give,   from: items}
+    karma:
+      model: signed_price
+      param: price
+      table:
+        minecraft:diamond: 3
+        minecraft:golden_apple: 3
+        minecraft:dragon_egg: 20
+        minecraft:nether_star: 20
+        minecraft:elytra: 20
+        minecraft:netherite_ingot: 3
+        minecraft:enchanted_golden_apple: 3
+        minecraft:music_disc_pigstep: 3
+        minecraft:ancient_debris: 5
+        minecraft:heart_of_the_sea: 5
+      max_cost: 50
+      pricing_rules: |-
+        price 写好感变化,消耗时取负数.
+        - 只收礼(有 take,无 keep,无 items):price = 1 或 2.
+        - 其余 price = -T.C 的算法:items 每件按 fill_item 的规则算后求和;交出的材料不抵扣.
+        - 只改 keep:改动都在原版上限内 C = 3~5(改的项多取高);超出原版上限 C = 10 + 5L + 20I.
+    confirm: true
+    card:
+      title: "确认请求"
+      current_label: "当前"
+      modified_label: "改成"
+      take_label: "上交"
+      items_label: "获得"
+      confirm_hover: "同意,扣除 {cost} 好感"
+      cancel_hover: "否决,无消耗"
+    done: "{player} 完成交易:{items}"
+
+  # -------------------------------------------------------------------------
+  # 传送到坐标
+  # -------------------------------------------------------------------------
+  # 🔴 apply: [{op: command}] 必须有 —— 没有它 steps 为空,整条动作会被当成
+  #    "只改好感不动游戏"立即结算,命令永不执行(静默失灵).
+  - name: teleport_to
+    label: 传送到坐标
+    desc: |-
+      玩家给出坐标要传过去时使用,同维度和跨维度都行.
+      跨维度填 dimension(如 minecraft:the_nether),不填就在当前维度内传送.
+      传到另一个玩家身边用 teleport_player_to.
+      调用后只发一张私聊确认卡,玩家点了才传送.
+      例:"把我传到 100 64 200";"把我传到地狱"则 dimension 填 minecraft:the_nether.
+    params:
+      player:
+        type: player
+        required: true
+        desc: 要传送的玩家游戏 ID
+      server:
+        type: str
+        required: false
+        desc: 动作发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填
+      x:
+        type: coord
+        required: true
+        label: X
+        desc: X 坐标,如 100 或 ~0(~0 = 当前 X 再加 0)
+      y:
+        type: coord
+        required: true
+        label: Y
+        desc: Y 坐标,如 64 或 ~(~ = 保持当前 Y)
+      z:
+        type: coord
+        required: true
+        label: Z
+        desc: Z 坐标,如 200 或 ~0(~0 = 当前 Z 再加 0)
+      dimension:
+        type: str
+        required: false
+        label: 目标维度
+        desc: |-
+          跨维度传送时填目标维度,如 minecraft:the_nether 或 the_end;留空 = 在当前维度内传送.
+          坐标按目标维度算,可能直接落进岩浆或虚空,只在玩家明确说了去哪个维度时才填.
+      cost:
+        type: int
+        required: false
+        min: 0
+        desc: 按计价规则算出的 T(含折扣),0 = 不收.
+    karma:
+      model: table_then_ai
+      max_cost: 30
+      pricing_rules: |-
+        C = ceil(距离/1000) + 10W.
+        距离按起终点三维直线算(相对坐标 ~ 先换算成绝对),缺起点用发起者位置;距离 > 0 但不足 1000 按 1 计.
+        W = 跨维度为 1,否则 0(填了 dimension 就是跨维度).
+    # 同维度:`tp <玩家> <x> <y> <z>`
+    # 跨维度必须换成 execute in —— `execute in  run tp` 是语法错误,
+    # 一条模板拼不出「留空就不带 execute in」的两种形状(见 template_when).
+    template: "tp {player} {x} {y} {z}"
+    template_when:
+      dimension: "execute in {dimension} run tp {player} {x} {y} {z}"
+    apply:
+      - {op: command, from: player}
+    card:
+      title: "确认传送"
+      dimension_label: "目标维度"
+      confirm_hover: "同意,扣除 {cost} 好感"
+      cancel_hover: "否决,无消耗"
+    confirm: true
+    done: "{player} 被传送到了 {x} {y} {z}"
+
+  # -------------------------------------------------------------------------
+  # 把玩家传送到另一个玩家身边
+  # -------------------------------------------------------------------------
+  - name: teleport_player_to
+    label: 传送到玩家
+    desc: |-
+      把一个玩家传到另一个玩家身边时使用:player 是被传送的,target 是目的地.
+      传到一组坐标用 teleport_to.
+      调用后只发一张私聊确认卡,玩家点了才传送.
+      例:"把 Steve 传到 Alex 身边".
+    params:
+      player:
+        type: player
+        required: true
+        desc: 被传送的玩家(不是目的地)
+      server:
+        type: str
+        required: false
+        desc: 动作发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填
+      target:
+        type: player
+        required: true
+        label: 目标玩家
+        desc: 目的地的玩家,player 会被传到他身边.两者别填反
+      cost:
+        type: int
+        required: false
+        min: 0
+        desc: 按计价规则算出的 T(含折扣),0 = 不收.
+    karma:
+      model: table_then_ai
+      max_cost: 30
+      pricing_rules: |-
+        发起者自己传到别人身边 C = 0;把别人传送(无论去哪)C = 1.
+    template: "tp {player} {target}"
+    apply:
+      - {op: command, from: player}
+    card:
+      title: "确认传送"
+      confirm_hover: "同意,扣除 {cost} 好感"
+      cancel_hover: "否决,无消耗"
+    confirm: true
+    done: "{player} 被传送到了 {target} 身边"
+
+  # -------------------------------------------------------------------------
+  # 给玩家药水效果
+  # -------------------------------------------------------------------------
+  # 🔴 `amplifier` 是**等级减一**（MC 的 `effect give` 就是如此）:填 0 玩家看到
+  #    的是等级 I。这是这个动作最容易错的一处,desc 里写死了。
+  # ⚠️ `seconds` 是 `duration` 类型(可填 infinite),不是 int —— 见
+  #    actions.py 的 normalize_duration。
+  - name: apply_effect
+    label: 给玩家药水效果
+    desc: |-
+      给玩家药水效果时使用,只消耗好感值,不涉及物品.
+      清除效果,或加本表没有的自定义效果,用 mc_command 写 effect.
+      调用后只发一张私聊确认卡,此刻效果没加,好感没扣.
+      例:"给我 10 分钟夜视".
+    params:
+      player:
+        type: player
+        required: true
+        desc: 要加效果的玩家游戏 ID
+      server:
+        type: str
+        required: false
+        desc: 动作发往哪台 MC 服务器(填上报名或显示名).只有一台在线时可省略;游戏内发起时不用填
+      fallback_display_name:
+        type: str
+        required: false
+        max_len: 24
+        desc: |-
+          效果的中文名,给卡片与公屏兜底.常用原版效果可省(插件自己认);本表没有的自定义效果必填,否则显示英文 ID.
+          例:夜视,力量.
+
+      effect:
+        type: str
+        required: true
+        label: 效果
+        desc: |-
+          效果 ID,可省略 minecraft: 前缀.常用:
+          speed 速度, haste 急迫, strength 力量, jump_boost 跳跃提升,
+          regeneration 生命恢复, resistance 抗性提升, fire_resistance 抗火,
+          water_breathing 水下呼吸, invisibility 隐身, night_vision 夜视,
+          health_boost 生命提升, absorption 伤害吸收, saturation 饱和,
+          slow_falling 缓降, dolphins_grace 海豚的恩惠, conduit_power 潮涌能量,
+          luck 幸运, glowing 发光, hero_of_the_village 村庄英雄,
+          instant_health 瞬间治疗, breath_of_the_nautilus 鹦鹉螺之息,
+          slowness 缓慢, mining_fatigue 挖掘疲劳, weakness 虚弱, poison 中毒,
+          wither 凋零, blindness 失明, nausea 反胃, hunger 饥饿,
+          levitation 飘浮, darkness 黑暗, unluck 霉运, instant_damage 瞬间伤害,
+          bad_omen 不祥之兆, trial_omen 试炼之兆, raid_omen 袭击之兆,
+          weaving 织网, oozing 渗浆, wind_charged 蓄风, infested 寄生.
+          本表没有的自定义效果填完整 ID(如 某模组:effect_id).
+      display_name:
+        type: str
+        required: false
+        max_len: 24
+        desc: 效果的中文名,与 fallback_display_name 写法相同,填哪个都行.
+      seconds:
+        type: duration
+        min: 1
+        max: 1000000
+        default: 600
+        show_on_card: true
+        desc: |-
+          持续秒数,默认 600(10 分钟),抗性提升默认 120(2 分钟);永久填 infinite.
+          instant_health / instant_damage 填的是刻(20 刻 = 1 秒).
+      amplifier:
+        type: int
+        min: 0
+        max: 255
+        default: 0
+        show_on_card: true
+        desc: |-
+          等级减一:填 0 是等级 I,填 1 是等级 II.
+          玩家说"夜视二"填 1.
+      hide_particles:
+        type: bool
+        default: true
+        desc: |-
+          是否隐藏效果粒子,默认 true.
+          填 false 时别的玩家看得见粒子,只在玩家明确要求时才填 false.
+      cost:
+        type: int
+        required: false
+        min: 0
+        desc: 按计价规则算出的 T(含折扣),0 = 不收.
+    template: "effect give {player} {effect} {seconds} {amplifier} {hide_particles}"
+    apply:
+      - {op: command, from: player}
+    karma:
+      model: table_then_ai
+      max_cost: 200
+      pricing_rules: |-
+        人数按 1 算.等级 = amplifier + 1(填 0 是等级 I).
+        基础:发光 1(只收 1 点,多久都一样);抗性提升 5 * 等级;其余效果 2 * 等级.
+        有限时长:其余效果 T = ceil(基础 * 秒数 / 600);抗性提升 T = ceil(基础 * 秒数 / 120).
+        无限时长(seconds 填 infinite):其余效果 T = 基础 * 10;抗性提升 T = 110 + 20 * amplifier.
+        例:3 分钟夜视(180,0)T = 1;10 分钟力量二(600,1)T = 4;2 分钟抗性二(120,1)T = 10;无限抗性五(amp 4)T = 190;发光 T = 1.
+    confirm: true
+    card:
+      title: "确认药水效果"
+      effect_label: "效果"
+      seconds_label: "持续"
+      # 卡片显示的是 amplifier 的**原始值**(0/1/2…)。玩家说"夜视二"时卡片
+      # 写「等级: 1」会让他以为填错,所以把换算直接写进标签。
+      amplifier_label: "等级(0=I)"
+      confirm_hover: "同意,扣除 {cost} 好感"
+      cancel_hover: "否决,无消耗"
+    # 公屏不带等级:卡片刚解释过换算,公屏再写一遍太长。
+    # `{display_name}` 由 actions.action_display_name 喂:AI 给的名字优先,
+    # 没给就查内置效果表,都认不出来才回落原文 ID。
+    done: "{player} 获得效果 {display_name},持续 {seconds}"
+
+  # -------------------------------------------------------------------------
+  # 拒收礼物(送的东西无价值 / 可量产)
+  # -------------------------------------------------------------------------
+  # ⚠️ 不拿走他的物品,所以 apply 是空的,也没有 clear.
+  # ⚠️ 不发确认卡 —— 拒收要玩家再点一次"确认"很奇怪.
+  - name: refuse_gift
+    label: 拒收礼物
+    desc: |-
+      玩家送的东西没价值或能量产时使用,不收,东西还在他背包里.
+      无价值的(木头,石头,沙子,泥土这类随手可得)delta 填 -1 或 -2;能量产的(铁锭,花,火药这类刷怪塔或机器能出的)delta 填 0.
+      有价值的用 trade_item(take 加正数 price 收礼).
+      reason 写一句给玩家看的话,私聊转达,不上公屏.
+      没有确认卡,调用后立刻生效,直接回话即可.
+      例:"送你一组木头".
+    params:
+      player:
+        type: player
+        required: true
+        desc: 玩家游戏 ID
+      display_name:
+        type: str
+        required: true
+        max_len: 24
+        desc: 他送的东西的名字,播报里给玩家看,如 石头
+      delta:
+        type: int
+        required: true
+        min: -2
+        max: 0
+        desc: |-
+          好感变化,只能 -2 / -1 / 0(填哪个见工具说明).
+          例:"送你一组木头"填 display_name=木头,delta=-1.
+      reason:
+        type: str
+        required: false
+        max_len: 60
+        desc: 一句话理由,私聊转达给玩家(不上公屏)
+    template: ""
+    apply: []
+    karma: {model: param, param: delta}
+    confirm: false
+    # 播报取 display_name 那侧(这个动作没有物品参数)
+    done_items_from: []
+    done: "{player} 送出 ⌜{display_name}⌝,被拒收了"

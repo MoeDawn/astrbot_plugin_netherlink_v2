@@ -1,0 +1,350 @@
+{
+  "connection": {
+    "description": "连接与服务器",
+    "type": "object",
+    "hint": "MC 端插件连到这里。先填端口和密钥，再去装 MC 端插件。",
+    "items": {
+      "ws_ports": {
+        "description": "端口绑定",
+        "type": "list",
+        "default": [],
+        "hint": "必填。每项写 显示名:端口，如 生存服:8765；只写端口号时显示为 MC。一台 MC 服占一个端口。⚠️ 两台服在 MC 端配置的 server-name 相同时会互相顶掉，消息随机丢失。",
+        "show_key": true
+      },
+      "auth_token": {
+        "description": "连接鉴权 Token",
+        "type": "string",
+        "default": "change-me",
+        "hint": "必须与 MC 端插件配置的 token 完全一致，否则连不上。⚠️ 上线前改掉默认值，否则知道端口的人都能冒充服务器连入。",
+        "secret": true,
+        "show_key": true
+      },
+      "ws_host": {
+        "description": "WebSocket 监听地址",
+        "type": "string",
+        "default": "0.0.0.0",
+        "hint": "保持 0.0.0.0 就是监听所有网卡。AstrBot 与 MC 在同一台机器时可填 127.0.0.1。",
+        "show_key": true
+      }
+    }
+  },
+  "qq": {
+    "description": "QQ 群互通",
+    "type": "object",
+    "hint": "哪些群和 MC 互通，哪些消息要同步。",
+    "items": {
+      "group_names": {
+        "description": "绑定的 QQ 群",
+        "type": "list",
+        "default": [],
+        "hint": "必填。只有这些群的消息会互通。每项写 群号 或 群号:群名，如 123456 或 123456:水群；不写群名时显示为群号。",
+        "show_key": true
+      },
+      "qq_platform_id": {
+        "description": "发群消息的机器人",
+        "type": "string",
+        "default": "",
+        "hint": "填 WebUI「机器人」页里的机器人名称。留空则用最后发言的那个机器人。⚠️ 名称写错时不推送，日志里会列出可用的名称。",
+        "show_key": true
+      },
+      "enable_chat": {
+        "description": "游戏聊天同步到群",
+        "type": "bool",
+        "default": true,
+        "show_key": true
+      },
+      "enable_join_leave": {
+        "description": "进服和退服同步到群",
+        "type": "bool",
+        "default": true,
+        "show_key": true
+      },
+      "enable_death": {
+        "description": "死亡消息同步到群",
+        "type": "bool",
+        "default": true,
+        "hint": "⚠️ 关掉后死亡扣好感也一起失效。",
+        "show_key": true
+      },
+      "enable_qq_to_mc": {
+        "description": "群消息转发进游戏",
+        "type": "bool",
+        "default": true,
+        "show_key": true
+      },
+      "sync_bot_msgs": {
+        "description": "机器人的回复也转发进游戏",
+        "type": "bool",
+        "default": true,
+        "hint": "关掉则只有群友的消息进游戏，机器人的回复不进。",
+        "condition": {
+          "enable_qq_to_mc": true
+        },
+        "show_key": true
+      },
+      "mc_ignored_players": {
+        "description": "忽略的玩家名",
+        "type": "list",
+        "default": [],
+        "hint": "这些名字产生的游戏事件（进服、退服、聊天、死亡、成就）一律不处理，也不推送到群。适合填机器人账号和小号。按名字精确匹配，不支持通配符。",
+        "show_key": true
+      }
+    }
+  },
+  "game": {
+    "description": "游戏内对话",
+    "type": "object",
+    "hint": "游戏内对话始终开启，首次安装后重启一次 AstrBot 才生效。这里只设机器人在游戏里的名字。",
+    "collapsed": true,
+    "items": {
+      "mc_bot_name": {
+        "description": "机器人在游戏里的名字",
+        "type": "string",
+        "default": "ai",
+        "hint": "用在模板的 {bot} 占位符里。",
+        "show_key": true
+      }
+    }
+  },
+  "status": {
+    "description": "服务器状态与互通",
+    "type": "object",
+    "hint": "多台服务器时的上下线通知和服务器之间的转发。",
+    "collapsed": true,
+    "items": {
+      "enable_server_status": {
+        "description": "服务器上下线通知",
+        "type": "bool",
+        "default": true,
+        "hint": "MC 服务器连上或断开时在群里说一声，群友能分清「服里没人说话」和「插件断了」。断开后 30 秒内连回来不播报。",
+        "show_key": true
+      },
+      "enable_cross_server": {
+        "description": "服务器之间转发消息",
+        "type": "bool",
+        "default": false,
+        "hint": "一台服的聊天、进退服、死亡消息转发到其他在线的服务器。只有一个服时没有效果。",
+        "show_key": true
+      }
+    }
+  },
+  "actions": {
+    "description": "结构化动作",
+    "type": "object",
+    "hint": "AI 只填参数，由插件拼指令和校验。",
+    "collapsed": true,
+    "items": {
+      "enable_actions": {
+        "description": "启用结构化动作",
+        "type": "bool",
+        "default": true,
+        "hint": "关掉后 AI 只能用 mc_command 手写指令。⚠️ 改动后要重启或热重载才生效。",
+        "show_key": true
+      },
+      "actions_file": {
+        "description": "动作目录文件",
+        "type": "string",
+        "default": "",
+        "hint": "留空用 data/plugin_data/netherlink/actions.yaml。首次启动会生成一份默认目录，已有文件不覆盖。",
+        "condition": {
+          "enable_actions": true
+        },
+        "show_key": true
+      },
+      "action_confirm_ttl": {
+        "description": "确认卡有效期（秒）",
+        "type": "int",
+        "default": 120,
+        "hint": "过期后点击无效，玩家会收到提示让他重新发起。",
+        "condition": {
+          "enable_actions": true
+        },
+        "show_key": true
+      }
+    }
+  },
+  "binding": {
+    "description": "账号绑定",
+    "type": "object",
+    "hint": "把游戏 ID 和 QQ 号对应起来，绑定后两边共用一份好感。",
+    "collapsed": true,
+    "items": {
+      "enable_binding": {
+        "description": "启用账号绑定",
+        "type": "bool",
+        "default": true,
+        "hint": "未绑定的玩家进服会收到提示和验证码，在群里发出验证码就完成绑定。关掉后不发码、不提示、不踢人。",
+        "show_key": true
+      },
+      "binding_group": {
+        "description": "接收验证码的群",
+        "type": "string",
+        "default": "",
+        "hint": "留空则所有绑定的群都能发验证码。⚠️ 填的群号必须在「绑定的 QQ 群」里，否则这条限制不起作用。",
+        "condition": {
+          "enable_binding": true
+        },
+        "show_key": true
+      },
+      "binding_join_gate": {
+        "description": "未绑定的玩家进服时踢出",
+        "type": "bool",
+        "default": false,
+        "hint": "关掉时只提示不踢人，玩家照常进服。",
+        "condition": {
+          "enable_binding": true
+        },
+        "show_key": true
+      },
+      "binding_gate_servers": {
+        "description": "强制绑定的服务器",
+        "type": "list",
+        "default": [],
+        "hint": "填 MC 端上报的 server-name。留空则所有服务器都强制绑定；填了则名单外的服务器不踢人，但仍发提示和验证码。",
+        "condition": {
+          "enable_binding": true,
+          "binding_join_gate": true
+        },
+        "show_key": true
+      },
+      "binding_exempt_players": {
+        "description": "不用绑定的玩家",
+        "type": "list",
+        "default": [],
+        "hint": "这些名字进服不会被踢，也收不到绑定提示。按名字精确匹配，不区分大小写。",
+        "condition": {
+          "enable_binding": true
+        },
+        "show_key": true
+      },
+      "binding_code_length": {
+        "description": "验证码位数",
+        "type": "int",
+        "default": 6,
+        "hint": "填 0 或负数按 6 位处理。",
+        "condition": {
+          "enable_binding": true
+        },
+        "show_key": true
+      },
+      "binding_code_ttl": {
+        "description": "验证码有效期（秒）",
+        "type": "int",
+        "default": 300,
+        "hint": "过期后重新进服领新码。填 0 或负数按 300 秒处理，不代表永久有效。",
+        "condition": {
+          "enable_binding": true
+        },
+        "show_key": true
+      }
+    }
+  },
+  "admin": {
+    "description": "管理员",
+    "type": "object",
+    "hint": "名单会作为事实告诉 AI，放不放行由 AI 决定。",
+    "collapsed": true,
+    "items": {
+      "admin_qq": {
+        "description": "管理员 QQ",
+        "type": "list",
+        "default": [],
+        "hint": "群聊里，这些 QQ 会被告诉 AI 是管理员。",
+        "show_key": true
+      },
+      "admin_mc": {
+        "description": "管理员游戏 ID",
+        "type": "list",
+        "default": [],
+        "hint": "游戏内，这些名字会被告诉 AI 是管理员。游戏内管理员只能在这里填。",
+        "show_key": true
+      }
+    }
+  },
+  "panel": {
+    "description": "管理面板",
+    "type": "object",
+    "hint": "面板上「快捷指令」分区的按钮，点击直接执行。",
+    "collapsed": true,
+    "items": {
+      "quick_commands": {
+        "description": "快捷指令（面板按钮）",
+        "type": "list",
+        "default": [],
+        "hint": "每项写 名称|指令|服务器，如 给钻石|give @s minecraft:diamond 1|survival。服务器段可省略，省略时只有恰好一台服在线才会发送。指令里不能有竖线。点击直接执行，不经 AI，也不消耗好感。",
+        "show_key": true
+      }
+    }
+  },
+  "karma": {
+    "description": "好感度",
+    "type": "object",
+    "hint": "好感的上下限、初始值、指令消耗上限和记录。",
+    "collapsed": true,
+    "items": {
+      "karma_min": {
+        "description": "好感度下限",
+        "type": "int",
+        "default": -50,
+        "hint": "允许负好感就填负数。⚠️ 必须小于上限，写反时上下限都会回退成 -50 和 200。",
+        "show_key": true
+      },
+      "karma_max": {
+        "description": "好感度上限",
+        "type": "int",
+        "default": 200,
+        "hint": "「文案」页里好感规则的数字会跟着上下限自动变。",
+        "show_key": true
+      },
+      "karma_initial": {
+        "description": "新玩家初始好感",
+        "type": "int",
+        "default": 20,
+        "hint": "超出上下限的值会被自动限制在范围内。",
+        "show_key": true
+      },
+      "max_command_cost": {
+        "description": "单条指令的消耗上限",
+        "type": "int",
+        "default": 100,
+        "hint": "AI 报的消耗超过这个数时按这个数扣。填 0 或负数则指令全部免费。",
+        "show_key": true
+      },
+      "karma_death_penalty": {
+        "description": "死亡扣除的好感",
+        "type": "int",
+        "default": 2,
+        "hint": "填 0 则不扣。⚠️ 需要「死亡消息同步到群」开着才生效。",
+        "show_key": true
+      },
+      "enable_advancement": {
+        "description": "获得成就时通知 AI",
+        "type": "bool",
+        "default": true,
+        "hint": "玩家获得成就后通知 AI，由 AI 加好感并在游戏和群里回一句祝贺。",
+        "show_key": true
+      },
+      "log_karma_changes": {
+        "description": "记录好感变化日志",
+        "type": "bool",
+        "default": true,
+        "hint": "只记对话引起的变化；指令消耗和死亡扣除另有日志。",
+        "show_key": true
+      },
+      "log_command_audit": {
+        "description": "记录指令审计",
+        "type": "bool",
+        "default": true,
+        "hint": "每次 AI 执行指令都写一条日志，并存到 data/plugin_data/netherlink/audit.jsonl，面板的「指令审计」读它。",
+        "show_key": true
+      },
+      "karma_records": {
+        "description": "好感度记录",
+        "type": "text",
+        "default": "{}",
+        "hint": "一般不用手改，平时在管理面板的「好感度」页改。⚠️ 清空等于记录归零；写成非法 JSON 后好感度的读写都会暂停。",
+        "show_key": true
+      }
+    }
+  }
+}

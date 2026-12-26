@@ -1,0 +1,310 @@
+# NetherLink 物品组件注册表（26.3）
+#
+# 只读，随插件分发，不进 data 目录。改它等于改代码，要随版本发布。
+# 每条:
+#   name   组件名(不带 minecraft: 前缀)
+#   desc   给 AI 看的说明,一律半角标点、不用 markdown
+#   shape  text | scalar | list | map | flag
+#   value  标量或列表元素的类型描述
+#   key    映射的键类型; value 映射的值类型
+#   item   列表元素是对象时的字段表
+#   auto_id  为每个列表元素生成唯一 id
+#   example  给测试用的最小样例
+version: 1
+components:
+  - name: custom_name
+    desc: 物品显示名,可带颜色与样式.写 {text:"龙鳞",color:"gold"} 或直接写 "龙鳞".
+    shape: text
+    example: {text: 龙鳞, color: gold}
+
+  - name: item_name
+    desc: 物品显示名,但不显示斜体.写法同 custom_name.
+    shape: text
+    example: 龙鳞
+
+  - name: lore
+    desc: 物品说明文字,每行一个.整套替换.
+    shape: list
+    value: {kind: text}
+    example: [第一行, 第二行]
+
+  - name: rarity
+    desc: 稀有度,影响名字颜色.
+    shape: scalar
+    value: {kind: enum, values: [common, uncommon, rare, epic]}
+    example: epic
+
+  - name: dyed_color
+    desc: 皮革类物品的本体颜色,十进制 RGB.对钻石/铁甲只存不显示.
+    shape: scalar
+    value: {kind: int, min: 0, max: 16777215}
+    example: 16711680
+
+  - name: item_model
+    desc: 物品外观模型,填原版物品 id.
+    shape: scalar
+    value: {kind: identifier}
+    example: anvil
+
+  - name: enchantment_glint_override
+    desc: 是否强制显示附魔光效.
+    shape: scalar
+    value: {kind: bool}
+    example: true
+
+  - name: tooltip_display
+    desc: 隐藏部分提示信息.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {hide_tooltip: true}
+
+  - name: custom_model_data
+    desc: 自定义模型数据,给资源包用.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {floats: [1], strings: [wow]}
+
+  - name: enchantments
+    desc: 附魔,整套替换.要保留原附魔必须一起写.
+    shape: map
+    key: {kind: identifier}
+    value: {kind: int, min: 1, max: 255}
+    example: {sharpness: 5, unbreaking: 3}
+
+  - name: stored_enchantments
+    desc: 附魔书上储存的附魔,整套替换.
+    shape: map
+    key: {kind: identifier}
+    value: {kind: int, min: 1, max: 255}
+    example: {sharpness: 5}
+
+  - name: enchantable
+    desc: 物品的可附魔等级.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {value: 5}
+
+  - name: repairable
+    desc: 物品能用什么修.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {items: "#acacia_logs"}
+
+  - name: attribute_modifiers
+    desc: 装备提供的属性加成.不要填 id,插件自动生成.
+    shape: list
+    auto_id: true
+    item:
+      type: {kind: enum, required: true, values: [
+        max_health, armor, armor_toughness, attack_damage, attack_knockback,
+        attack_speed, block_break_speed, block_interaction_range,
+        entity_interaction_range, burning_time, explosion_knockback_resistance,
+        fall_damage_multiplier, flying_speed, follow_range, gravity,
+        jump_strength, knockback_resistance, luck, max_absorption,
+        mining_efficiency, movement_efficiency, movement_speed, oxygen_bonus,
+        safe_fall_distance, scale, sneaking_speed, spawn_reinforcements,
+        step_height, submerged_mining_speed, sweeping_damage_ratio,
+        water_movement_efficiency, waypoint_transmit_range,
+        waypoint_receive_range, camera_distance, below_name_distance,
+        name_tag_distance, bounciness, friction_modifier, air_drag_modifier,
+        tempt_range]}
+      amount: {kind: number, required: true}
+      operation: {kind: enum, required: true,
+                  values: [add_value, add_multiplied_base, add_multiplied_total]}
+      slot: {kind: enum, default: any,
+             values: [any, mainhand, offhand, hand, armor, head, chest, legs,
+                      feet, body, saddle]}
+    example: [{type: armor, amount: 2, operation: add_value, slot: chest}]
+
+  - name: max_damage
+    desc: 物品的最大耐久.
+    shape: scalar
+    value: {kind: int, min: 1}
+    example: 100
+
+  - name: damage
+    desc: 物品当前损耗的耐久.
+    shape: scalar
+    value: {kind: int, min: 0}
+    example: 5
+
+  - name: unbreakable
+    desc: 不可破坏.填 true.
+    shape: flag
+    example: true
+
+  - name: repair_cost
+    desc: 铁砧修理惩罚等级.
+    shape: scalar
+    value: {kind: int, min: 0}
+    example: 5
+
+  - name: weapon
+    desc: 武器参数.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {item_damage_per_attack: 1}
+
+  - name: attack_range
+    desc: 攻击距离.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {min_reach: 0.1, max_reach: 4.0}
+
+  - name: damage_resistant
+    desc: 对某类伤害免疫.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {types: "#is_fire"}
+
+  - name: food
+    desc: 食物属性.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {nutrition: 5, saturation: 5}
+
+  - name: consumable
+    desc: 可消耗属性.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {consume_seconds: 0.5, animation: eat}
+
+  - name: use_remainder
+    desc: 用完后剩下的物品.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {id: short_grass, count: 1}
+
+  - name: use_cooldown
+    desc: 使用冷却.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {seconds: 2, cooldown_group: test_group}
+
+  - name: use_effects
+    desc: 使用时的效果.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {can_sprint: true}
+
+  - name: potion_contents
+    desc: 药水内容.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {potion: healing}
+
+  - name: suspicious_stew_effects
+    desc: 迷之炖菜的效果列表.
+    shape: list
+    value: {kind: any}
+    example: [{id: absorption, duration: 200}]
+
+  - name: ominous_bottle_amplifier
+    desc: 不祥之瓶的等级.
+    shape: scalar
+    value: {kind: int, min: 0, max: 4}
+    example: 2
+
+  - name: equippable
+    desc: 可装备属性.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {slot: feet, asset_id: gold}
+
+  - name: glider
+    desc: 可当鞘翅滑翔.填 true.
+    shape: flag
+    example: true
+
+  - name: trim
+    desc: 盔甲纹饰.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {material: amethyst, pattern: bolt}
+
+  - name: written_book_content
+    desc: 成书的作者与内容.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {author: 我, title: 书}
+
+  - name: writable_book_content
+    desc: 书与笔的内容.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {pages: [第一页]}
+
+  - name: fireworks
+    desc: 烟花火箭.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {flight_duration: 2}
+
+  - name: firework_explosion
+    desc: 烟花爆炸效果.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {shape: creeper}
+
+  - name: instrument
+    desc: 山羊角的乐器.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {sound_event: {sound_id: "entity.turtle.egg_break", range: 10}, description: "", range: 15, use_duration: 20}
+
+  - name: jukebox_playable
+    desc: 唱片可播放的曲目.
+    shape: scalar
+    value: {kind: identifier}
+    example: far
+
+  - name: profile
+    desc: 玩家头颅的拥有者.
+    shape: map
+    key: {kind: string}
+    value: {kind: any}
+    example: {name: Notch}
+
+  - name: container
+    desc: 容器里装的物品.
+    shape: list
+    value: {kind: any}
+    example: [{slot: 0, item: {id: stick, count: 1}}]
+
+  - name: bundle_contents
+    desc: 收纳袋里的物品.
+    shape: list
+    value: {kind: any}
+    example: [{id: stick, count: 1}]
+
+  - name: charged_projectiles
+    desc: 弩里装填的箭.
+    shape: list
+    value: {kind: any}
+    example: [{id: arrow, count: 1}]
+
+  - name: recipes
+    desc: 知识之书包含的配方.
+    shape: list
+    value: {kind: identifier}
+    example: [acacia_button]

@@ -1,0 +1,215 @@
+# -*- coding: utf-8 -*-
+"""配置解析与运行期常量。
+
+一次解析、处处复用：热路径只做属性读取，不再逐事件 `config.get(...)`。
+配置解析仍然是**静默**的——填错不报错，只是安静地不生效；启动日志的四行
+「已配置的…」是唯一能立刻看出解析结果的地方。
+
+⚠️ 与 `_conf_schema.json` 的 default 必须逐项对齐；默认值集中在 `defaults.py`，
+避免代码与 schema 两份副本漂移。提示词与消息模板不在配置项里，由
+`prompt_store.PromptStore` 管理；模板表在插件构造时填进 `templates`。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from astrbot.api import logger
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+try:
+    from . import audit, bindings, defaults
+    from .nl_config import (
+        _flatten,
+        _parse_csv,
+        _parse_group_names,
+        _parse_ws_ports,
+        _read_int,
+        config_get,
+    )
+except ImportError:  # 插件以顶层模块方式加载时
+    import audit
+    import bindings
+    import defaults
+    from nl_config import (
+        _flatten,
+        _parse_csv,
+        _parse_group_names,
+        _parse_ws_ports,
+        _read_int,
+        config_get,
+    )
+
+# 游戏内一次 LLM 对话回复的最大长度（超出截断，MC 聊天框放不下太长的文本）
+MC_REPLY_MAX_LEN = 1500
+
+# 游戏侧在 AstrBot 里的**平台标识**。
+GAME_PLATFORM_ID = "netherlink_mc"
+
+# 插件自身的名字，必须与 metadata.yaml 的 `name` 逐字一致。
+# 2026-12-26 起带 _v2：这是重写后的新插件，与旧版 astrbot_plugin_netherlink 并存时靠它认自己。
+PLUGIN_NAME = "astrbot_plugin_netherlink_v2"
+
+# 兜底显示名：没在 ws_ports 里给那台配显示名时用它。
+DEFAULT_SERVER_DISPLAY = "MC"
+
+# 下线播报延迟确认（秒）——断线防抖。MC 端断开后这么久还没连回来，才往群里播下线；
+# 期间连回来的，上下线都不播（MC 端的重连退避是 3 → 6 → 10 秒，之后每 10 秒一次）。
+# 改这个数要同步配置页提示与文案页说明（守卫 test_docs_follow_the_offline_delay）。
+SERVER_OFFLINE_CONFIRM_DELAY = 30.0
+
+
+class Settings:
+    """把 AstrBot 配置解析成运行期属性。
+
+    `config` 保留引用：面板与少量需要「改完立即生效」的开关仍从它读。
+    其余值在构造时定型——AstrBot 保存配置后会重载插件，定型是安全的。
+    """
+
+    def __init__(self, config) -> None:
+        self.config = config
+        # 配置在文件里是分组的（{"connection": {...}, "qq": {...}}）。下面一律读摊平后
+        # 的视图，各处照旧只认一个键；写回不走这份视图，见 nl_config.config_set。
+        config = _flatten(config)
+
+        # ---- WS 服务端 ----
+        self.ws_host: str = config.get("ws_host", "0.0.0.0")
+        self.ws_bindings: list = _parse_ws_ports(config.get("ws_ports", []))
+        self.port_display_names: dict = dict(
+            (port, label) for label, port in self.ws_bindings if label
+        )
+        self.auth_token: str = config.get("auth_token", "")
+
+        # ---- QQ 侧 ----
+        self.qq_platform_id: str = str(config.get("qq_platform_id") or "").strip()
+        self.admin_qq: set = _parse_csv(config.get("admin_qq", []))
+        self.group_names: dict = _parse_group_names(config.get("group_names") or [])
+        self.mc_bot_name: str = str(
+            config.get("mc_bot_name", defaults.DEFAULT_BOT_NAME) or defaults.DEFAULT_BOT_NAME
+        )
+
+        # ---- 游戏侧名单 ----
+        self.mc_ignored_players: set = _parse_csv(config.get("mc_ignored_players", []))
+        self.admin_mc: set = _parse_csv(config.get("admin_mc", []))
+        self.admin_mc_lower: set = {k.lower() for k in self.admin_mc}
+        self.ignored_lower: set = {str(k).strip().lower() for k in self.mc_ignored_players}
+
+        # ---- 开关（启动期定型）----
+        self.enable_server_status: bool = bool(config.get("enable_server_status", True))
+        self.enable_cross_server: bool = bool(config.get("enable_cross_server", False))
+        self.enable_actions: bool = bool(config.get("enable_actions", True))
+        self.enable_binding: bool = bool(config.get("enable_binding", True))
+        self.binding_join_gate: bool = bool(config.get("binding_join_gate", False))
+        self.binding_gate_servers: set = _parse_csv(config.get("binding_gate_servers", []))
+        self.log_karma_changes: bool = bool(config.get("log_karma_changes", True))
+        self.log_command_audit: bool = bool(config.get("log_command_audit", True))
+
+        # ---- 好感度 ----
+        self.karma_min: int = _read_int(config, "karma_min", -50)
+        self.karma_max: int = _read_int(config, "karma_max", 200)
+        if self.karma_min >= self.karma_max:
+            logger.warning(
+                f"NetherLink: karma_min({self.karma_min}) >= karma_max({self.karma_max})，"
+                f"区间非法，已回退默认 -50~200"
+            )
+            self.karma_min, self.karma_max = -50, 200
+        try:
+            from .karma import clamp_value
+        except ImportError:
+            from karma import clamp_value
+        try:
+            self.karma_initial: int = clamp_value(
+                int(config.get("karma_initial", 20)), self.karma_min, self.karma_max
+            )
+        except (TypeError, ValueError, OverflowError):
+            self.karma_initial = clamp_value(20, self.karma_min, self.karma_max)
+        try:
+            self.karma_death_penalty: int = max(
+                0, int(config.get("karma_death_penalty", 2))
+            )
+        except (TypeError, ValueError, OverflowError):
+            self.karma_death_penalty = 2
+        try:
+            self.max_command_cost: int = max(0, int(config.get("max_command_cost", 100)))
+        except (TypeError, ValueError, OverflowError):
+            self.max_command_cost = 100
+
+        # ---- 绑定 ----
+        self.binding_group: str = str(config.get("binding_group") or "").strip()
+        self.binding_code_length: int = _read_int(config, "binding_code_length", 6)
+        self.binding_code_ttl: int = _read_int(config, "binding_code_ttl", 300)
+        self.binding_exempt_players: set = _parse_csv(
+            config.get("binding_exempt_players", [])
+        )
+        self.exempt_lower: set = {
+            str(k).strip().lower() for k in self.binding_exempt_players
+        }
+
+        # ---- 结构化动作 ----
+        self.actions_file: str = str(config.get("actions_file") or "").strip()
+        try:
+            ttl = float(config.get("action_confirm_ttl", 120))
+        except (TypeError, ValueError):
+            ttl = 120.0
+        self.action_confirm_ttl: float = ttl if ttl > 0 else 120.0
+
+        # ---- 消息模板 ----
+        # 文案由 PromptStore 管理；插件构造时用它的 templates() 原地填满这张表，
+        # 面板改完文案也是原地刷新——各处持有的引用不会失效。
+        self.templates: dict = {}
+
+        # ---- 数据目录 ----
+        self.data_dir: Path = Path(get_astrbot_plugin_data_path())
+        self.karma_dir: Path = self.data_dir / "netherlink"
+        self.karma_path: Path = self.karma_dir / "karma.json"
+        self.prompt_path: Path = self.karma_dir / "prompts.json"
+        self.bindings_path: Path = bindings.bindings_path(self.data_dir)
+        self.audit_path: Path = audit.audit_path(self.data_dir)
+        self.actions_path: Path = (
+            Path(self.actions_file) if self.actions_file
+            else self.karma_dir / "actions.yaml"
+        )
+
+        # ---- 启动诊断（只报一次）----
+        self._log_parsed_config()
+
+    # ------------------------------------------------------------------
+    # 动态开关（面板/配置保存后可即时生效的那几个）
+    # ------------------------------------------------------------------
+    def flag(self, key: str, default=True) -> bool:
+        """读一个布尔配置项。热路径用；缺省值与旧实现一致。"""
+        try:
+            return bool(config_get(self.config, key, default))
+        except Exception:
+            return bool(default)
+
+    def _log_parsed_config(self) -> None:
+        """启动时打出**解析之后**的四项。"""
+        servers = "、".join(
+            f"{disp}({port})" for disp, port in self.ws_bindings
+        ) or "无"
+        groups = "、".join(
+            f"{name}({gid})" for gid, name in self.group_names.items()
+        ) or "无"
+        admins = (
+            f"qq: {'、'.join(sorted(self.admin_qq)) or '无'}; "
+            f"mc: {'、'.join(sorted(self.admin_mc)) or '无'}"
+        )
+        binding = "已开启" if self.enable_binding else "未开启"
+        if self.enable_binding and self.binding_gate_servers:
+            binding += "（强制绑定名单: " + "、".join(
+                sorted(self.binding_gate_servers)
+            ) + "）"
+        logger.info(
+            "NetherLink: 已配置的服务器 —— %s\n"
+            "NetherLink: 已绑定的群聊 —— %s\n"
+            "NetherLink: 已配置的管理员 —— %s\n"
+            "NetherLink: 账号绑定 —— %s",
+            servers, groups, admins, binding,
+        )
+
+    def binding_gate_applies(self, server_id: str) -> bool:
+        """这台服务器要不要踢未绑定玩家（按 server-name 精确匹配）。"""
+        if not self.binding_gate_servers:
+            return True
+        return str(server_id or "") in self.binding_gate_servers

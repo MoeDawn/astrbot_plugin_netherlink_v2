@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 测试（不随仓库分发；本机开发用）
+tests/
+pytest.ini
+
+# 运行期数据（好感/绑定/审计/文案）在 AstrBot 的 data 目录下，不该出现在插件目录里
+data/
+
+# 含明文 NapCat 反连 Token 与服务器 IP，绝不入库。
+# ⚠️ 规则用**通配**而不是精确文件名：现状文件名是 `roubot`（疑为 `robot` 的笔误），
+#    写死一种拼写的话，另一种拼写就会漏——而漏的后果是 token 被**静默**提交进 git。
+*bot_config*.md
+
+# 我的实际插件配置（含明文 auth_token 与服务器地址），与根仓库同一条通配规则
+*myconfig*
+
+# 打好的插件包
+*.zip
