@@ -4,15 +4,16 @@
 from __future__ import annotations
 
 import asyncio
+import time
 
 from astrbot.api import logger
 
 try:
     from . import binding_flow
-    from .settings import SERVER_OFFLINE_CONFIRM_DELAY
+    from .settings import HANDOFF_GRACE, SERVER_OFFLINE_CONFIRM_DELAY
 except ImportError:  # 插件以顶层模块方式加载时
     import binding_flow
-    from settings import SERVER_OFFLINE_CONFIRM_DELAY
+    from settings import HANDOFF_GRACE, SERVER_OFFLINE_CONFIRM_DELAY
 
 
 class Dispatcher:
@@ -105,6 +106,8 @@ class Dispatcher:
             return
         if online and self._reconnected_before_offline_broadcast(server_id):
             return
+        if online and self._came_back_after_unload(server_id):
+            return
         key = "server_online" if online else "server_offline"
         try:
             text = self.plugin.transport.fmt(
@@ -114,6 +117,9 @@ class Dispatcher:
         except Exception as e:
             logger.warning(f"NetherLink: 服务器状态播报渲染失败（忽略）: {e}")
             return
+        if not online:
+            # 群友这就知道它断开了；之后再连上是有意义的消息，交接条对它不再管用
+            self.plugin._handoff.pop(server_id, None)
         await self.plugin.transport.broadcast(text)
 
     def _reconnected_before_offline_broadcast(self, server_id: str) -> bool:
@@ -131,6 +137,25 @@ class Dispatcher:
         task.cancel()
         logger.info(
             f"NetherLink: MC 服务器 [{server_id}] 在下线播报前重新连上，不播报上下线"
+        )
+        return True
+
+    def _came_back_after_unload(self, server_id: str) -> bool:
+        """重载 / 重启后头一次连回来——群友没见过它断开，不播「已连接」。
+
+        判断依据是交接条（见 handoff.py）：上一个实例卸载时这台服连着，且距卸载不超过
+        HANDOFF_GRACE。只要播过一次「已断开」，broadcast_server_status 就把它从条上划掉了，
+        所以这里撞上的只可能是「群友确实没被告知断开」的。过了宽限期的条目顺手清掉。
+        """
+        t = self.plugin._handoff.get(server_id)
+        if t is None:
+            return False
+        if time.time() - t > HANDOFF_GRACE:
+            self.plugin._handoff.pop(server_id, None)
+            return False
+        logger.info(
+            f"NetherLink: MC 服务器 [{server_id}] 是上一个实例卸载 / 重启后重新连上的，"
+            f"不播报「已连接」"
         )
         return True
 

@@ -25,6 +25,7 @@ class McConn:
     ws: object
     port: int
     reported_name: str
+    features: tuple = ()       # hello 帧里声明的可选能力（如 "enchant_merge"）；旧版插件没有
 
     @property
     def closed(self) -> bool:

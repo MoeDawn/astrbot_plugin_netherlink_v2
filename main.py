@@ -8,7 +8,8 @@
     1. 启动 WebSocket 服务端，接收 MC 端连入（token 鉴权；重连由 MC 端负责）
     2. 绑定群 QQ 消息 -> 渲染后下发 MC 广播
     3. MC 事件 -> 按模板推群；bot_chat 走 AstrBot 原生平台管线
-    4. 注册内置 LLM 工具：给物品、送礼、药水效果、传送由插件定价并发确认卡；
+    4. 注册内置 LLM 工具：给物品、药水效果、传送由插件定价并发确认卡；送礼没有确认卡，
+       由 AI 判断收不收、定好感变化，插件让 MC 立即执行；
        mc_inspect / mc_command / mc_karma 直接执行（不做权限判断）
 """
 
@@ -47,6 +48,7 @@ try:
     from . import binding_flow
     from . import bindings
     from . import defaults
+    from . import handoff
     from . import item_components  # noqa: F401
     from . import mc_platform as _mc_platform
     from . import panel
@@ -62,6 +64,9 @@ try:
     from .binding_service import BindingService
     from .commands import CommandRunner
     from .action_flow import ActionFlow
+    from .karma_sync import KarmaSync
+    from .qq_commands import QqCommands
+    from . import qq_commands
     from .ws_server import WsServer
     from .persistence import AuditLog, Persistence
     from .prompt_store import PromptStore
@@ -84,6 +89,7 @@ except ImportError:  # 插件以顶层模块方式加载时
     import binding_flow
     import bindings
     import defaults
+    import handoff
     import item_components  # noqa: F401
     import mc_platform as _mc_platform
     import panel
@@ -99,6 +105,9 @@ except ImportError:  # 插件以顶层模块方式加载时
     from binding_service import BindingService
     from commands import CommandRunner
     from action_flow import ActionFlow
+    from karma_sync import KarmaSync
+    from qq_commands import QqCommands
+    import qq_commands
     from ws_server import WsServer
     from persistence import AuditLog, Persistence
     from prompt_store import PromptStore
@@ -158,9 +167,12 @@ class NetherLinkPlugin(Star):
         self._port_owner: dict = {}
         self._server_offline_tasks: dict = {}
         self._terminating: bool = False
+        # 上一个实例卸载时在线的服务器 {服务器: 卸载时刻}（见 handoff.py）
+        self._handoff: dict = handoff.read_handoff(self.settings.handoff_path)
         self._pending_cmds: dict = {}
         self._pending_inspects: dict = {}
         self._pending_snapshots: dict = {}
+        self._pending_inventories: dict = {}    # 整包清单请求 {id: future}
         self._pending_actions: dict = {}
         # 确认卡 token 单调递增、从 TOKEN_BASE 起（与快捷指令的审计 id 不混）
         self._action_token_seq: int = action_flow.TOKEN_BASE - 1
@@ -180,9 +192,13 @@ class NetherLinkPlugin(Star):
         self.bindings = BindingService(self)
         self.karma = KarmaService(self.settings, config, self.persist)
         self.karma.bind_table(lambda: self.bindings.table)
+        self.qq_commands = QqCommands(self)
         self.dispatcher = Dispatcher(self)
         self.commands = CommandRunner(self)
         self.actions = ActionFlow(self)
+        # 好感一变就推给 MC 端（本地菜单显示用）。放在 actions 之后：绑定变化也走它
+        self.karma_sync = KarmaSync(self)
+        self.karma.on_change = self.karma_sync.changed
         self.ws = WsServer(self)
 
         # ---- 启动 ----
@@ -303,7 +319,17 @@ class NetherLinkPlugin(Star):
             "is_admin": "是管理员." if is_admin else "不是管理员.",
             "server": self.transport.server_display(server_id),
             "binding": self._binding_fragment(identity, source, qq_id),
+            "karma": self._karma_of(identity, source, qq_id),
         }
+
+    def _karma_of(self, identity: str, source: str, qq_id: str = "") -> str:
+        """发起者当前的好感，给身份块用（本地查表，没有往返）。
+
+        键与扣费、`mc_karma` 用的是同一个：游戏侧发起者绑了 QQ 就落到那个 QQ 名下。
+        """
+        if source == "qq" and not str(qq_id or ""):
+            return ""                # 连 QQ 号都没有就不知道是谁的：不编一个数
+        return str(self.karma.get(self.karma.identity_key(source, identity, qq_id)))
 
     def _binding_fragment(self, identity: str, source: str,
                           qq_id: str = "") -> str:
@@ -681,24 +707,14 @@ class NetherLinkPlugin(Star):
         人格由 AstrBot 按会话自己应用，插件不再重复注入。
         """
         try:
+            game = self._is_game_event(event)
+            if game:
+                # 身份先记到事件上，与这次请求要不要注入无关：工具靠它认出「游戏侧发起」。
+                # 放在「已注入就返回」后面的话，同一请求第二次进钩子的那个事件就会被当成 QQ 侧
+                player, server_id = self._note_game_initiator(event)
             if _has_injected_context(req):
                 return
-            if self._is_game_event(event):
-                direct = event.get_extra("netherlink_direct_initiator") or {}
-                player = str(
-                    direct.get("player")
-                    or event.get_sender_name()
-                    or event.get_sender_id()
-                    or "?"
-                )
-                server_id = str(
-                    direct.get("server_id") or event.get_session_id() or ""
-                )
-                event.set_extra(
-                    "netherlink_ctx",
-                    {"source": "game", "player": player,
-                     "server_id": server_id},
-                )
+            if game:
                 text = await self._build_context(
                     player, self._game_is_admin(player), server_id, "game"
                 )
@@ -715,7 +731,8 @@ class NetherLinkPlugin(Star):
                 )
                 who = f"发起者 {identity}，{'是' if is_admin else '不是'}管理员"
             _append_ephemeral_user_context(req, text)
-            logger.info(f"NetherLink: 已注入对话上下文 —— {who}")
+            # 每次请求都走这里，info 会刷屏；真要排查时打开 debug
+            logger.debug(f"NetherLink: 已注入对话上下文 —— {who}")
         except Exception as e:
             logger.error(f"NetherLink: 注入对话上下文失败: {e}")
 
@@ -782,6 +799,10 @@ class NetherLinkPlugin(Star):
                 text = _mc_chain_to_plain(getattr(event, "message_obj", None))
                 if not text:
                     return
+            # AstrBot 已在唤醒检查阶段去掉前缀并置 is_at_or_wake_command；只挡被唤醒的指令，
+            # 没唤醒的同名消息是普通聊天
+            if qq_commands.is_command(text, getattr(event, "is_at_or_wake_command", False)):
+                return          # 本插件的指令是问机器人的，不转进游戏聊天
             if self.settings.enable_binding and await self.bindings.try_bind_with_code(
                 event, group_id, text
             ):
@@ -799,8 +820,70 @@ class NetherLinkPlugin(Star):
             logger.error(f"NetherLink: QQ->MC 转发失败: {e}")
 
     # ------------------------------------------------------------------
+    # QQ 端指令（只读、不扣好感、不触发 AI、不进游戏聊天）
+    # 逻辑与文案在 qq_commands.py；处理器必须是插件类上的方法，AstrBot 只认这里的
+    # ------------------------------------------------------------------
+    @filter.command("查询好感")
+    async def cmd_query_karma(self, event):
+        """/查询好感：你自己的好感值"""
+        async for ret in self._qq_command(
+                event, lambda: self.qq_commands.karma_text(event)):
+            yield ret
+
+    @filter.command("查询服务器")
+    async def cmd_query_servers(self, event):
+        """/查询服务器：在线的服务器和在线人数"""
+        async for ret in self._qq_command(event, self.qq_commands.servers_text):
+            yield ret
+
+    async def _qq_command(self, event, make_text):
+        """把一段话当作指令的回复发出去：只留在 QQ，发完就停，不交给 AI。"""
+        try:
+            # 游戏里没有「自己的 QQ 好感」可查；好感与在线人数都在本地菜单里
+            text = (qq_commands.GAME_HINT if self._is_game_event(event)
+                    else await make_text())
+        except Exception as e:
+            logger.error(f"NetherLink: QQ 指令执行失败: {e}")
+            text = qq_commands.ERROR
+        try:
+            # 与 forward_qq_reply_to_mc 约定的标记：这条回复不转进游戏聊天
+            event._netherlink_forwarded = True
+        except Exception:
+            pass
+        yield event.plain_result(text)
+        # 必须停：AstrBot 在处理器跑完后会清掉结果、再照常调 AI（见其 star_request 与
+        # ProcessStage）；停了之后结果保留、只发这一条，后面的处理器与 AI 都不再跑
+        event.stop_event()
+
+    def _is_qq_event(self, event) -> bool:
+        """是不是 QQ（aiocqhttp）来的消息，群聊或私聊都算。拿不准（读不到平台列表）时当作是。"""
+        try:
+            ids = self._inject_platform_ids()
+            return not ids or str(event.get_platform_id() or "") in ids
+        except Exception:
+            return True
+
+    # ------------------------------------------------------------------
     # 工具
     # ------------------------------------------------------------------
+    def _note_game_initiator(self, event) -> tuple:
+        """把游戏侧发起者记到事件上，返回 `(玩家, 服务器)`。工具据此认出「游戏侧发起」。"""
+        direct = event.get_extra("netherlink_direct_initiator") or {}
+        player = str(
+            direct.get("player")
+            or event.get_sender_name()
+            or event.get_sender_id()
+            or "?"
+        )
+        server_id = str(
+            direct.get("server_id") or event.get_session_id() or ""
+        )
+        event.set_extra(
+            "netherlink_ctx",
+            {"source": "game", "player": player, "server_id": server_id},
+        )
+        return player, server_id
+
     @staticmethod
     def _game_identity_from(event):
         try:
@@ -857,20 +940,23 @@ class NetherLinkPlugin(Star):
             ("karma", self.panel.api_karma, ["GET"], "好感度记录"),
             ("bindings", self.panel.api_bindings, ["GET"], "QQ↔游戏账号绑定表"),
             ("diagnostics", self.panel.api_diagnostics, ["GET"], "配置解析结果"),
+            ("config", self.panel.api_config, ["GET"], "配置项列表"),
             ("players", self.panel.api_players, ["GET"], "在线玩家"),
             ("audit", self.panel.api_audit, ["GET"], "指令审计"),
             ("karma/set", self.panel.api_karma_set, ["POST"], "设置好感度"),
             ("karma/delete", self.panel.api_karma_delete, ["POST"], "删除好感度记录"),
+            ("config/save", self.panel.api_config_save, ["POST"], "保存配置项"),
             ("bindings/rebind", self.panel.api_bindings_rebind, ["POST"], "改绑"),
             ("bindings/unbind", self.panel.api_bindings_unbind, ["POST"], "解绑"),
             ("bindings/migrate", self.panel.api_bindings_migrate, ["POST"], "迁移好感"),
             ("actions", self.panel.api_actions, ["GET"], "AI 游戏工具列表"),
             ("commands", self.panel.api_commands, ["GET"], "快捷指令"),
             ("commands/run", self.panel.api_commands_run, ["POST"], "执行快捷指令"),
-            ("prompts", self.panel.api_prompts, ["GET"], "文案列表"),
-            ("prompts/save", self.panel.api_prompts_save, ["POST"], "保存文案"),
-            ("prompts/reset", self.panel.api_prompts_reset, ["POST"], "恢复默认文案"),
-            ("prompts/preview", self.panel.api_prompts_preview, ["POST"], "预览文案"),
+            ("commands/save", self.panel.api_commands_save, ["POST"], "保存快捷指令"),
+            ("prompts", self.panel.api_prompts, ["GET"], "消息模板列表"),
+            ("prompts/save", self.panel.api_prompts_save, ["POST"], "保存消息模板"),
+            ("prompts/reset", self.panel.api_prompts_reset, ["POST"], "恢复默认"),
+            ("prompts/preview", self.panel.api_prompts_preview, ["POST"], "预览消息模板"),
         )
         registered = 0
         try:
@@ -892,6 +978,24 @@ class NetherLinkPlugin(Star):
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
+    def _write_handoff(self) -> None:
+        """卸载前把在线服务器写进交接条，给下一个实例看（见 handoff.py）。
+
+        ⚠️ 必须在 `ws.stop()` **之前**调：连接一关，`_mc_conns` 就空了。
+        写不进去只记日志，不影响卸载——代价只是重载后多播一句「已连接」。
+        """
+        try:
+            connected = sorted(
+                sid for sid, conn in list(self._mc_conns.items()) if not conn.closed
+            )
+            if handoff.write_handoff(self.settings.handoff_path, connected):
+                logger.info(
+                    f"NetherLink: 已留交接条（卸载时在线：{'、'.join(connected)}）；"
+                    f"它们在宽限期内重新连上时不播「已连接」"
+                )
+        except Exception as e:
+            logger.warning(f"NetherLink: 写交接条失败（忽略）: {e}")
+
     async def terminate(self):
         self._terminating = True
         try:
@@ -899,6 +1003,9 @@ class NetherLinkPlugin(Star):
         except Exception:
             pass
         self._pending_actions.clear()
+
+        # 交接条：趁连接还在，先记下现在连着谁（见 handoff.py）。
+        self._write_handoff()
 
         # 停 WS：先取消启动/绑定任务，再并行关连接，最后 cleanup runner。
         if self._ws_task is not None:
@@ -933,6 +1040,10 @@ class NetherLinkPlugin(Star):
             if not fut.done():
                 fut.cancel()
         self._pending_snapshots.clear()
+        for fut in self._pending_inventories.values():
+            if not fut.done():
+                fut.cancel()
+        self._pending_inventories.clear()
 
         try:
             await self.audit_log.flush()

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """AI 游戏工具：参数表、参数校验、steps、确认卡、指令。
 
-7 个工具在这里**声明**：名字、参数表（JSON Schema）、哪几条说明取自文案页。
+7 个工具在这里**声明**：名字、参数表（JSON Schema）、哪几条说明取自消息模板页。
 
     mc_trade     给物品 / 交换 / 修改玩家身上的物品
     mc_gift      收礼（accept）或婉拒（reject）
@@ -234,7 +234,12 @@ def _render_components(ir, scope: str) -> str:
 _ID_PATTERN = "^(?:[A-Za-z0-9_.-]+:)?[A-Za-z0-9_./-]+$"
 _COUNT = {"type": "integer", "minimum": 1, "maximum": 6400}
 _NAME = {"type": "string", "minLength": 1, "maxLength": 24}
-_SLOT = {"type": "string", "enum": sorted(_SLOTS)}
+_ITEM_ID = {"type": "string", "pattern": _ID_PATTERN}
+# 「他拿在主手的那一组」。槽位由插件自己找（item_ops），AI 不填槽位
+_FROM = {"type": "string", "enum": ["hand"],
+         "description": "填 hand 表示他拿在主手的那一组（数量不填 = 整组）"}
+_RE_SAY_ILLEGAL = re.compile(r"[§\x00-\x1f\x7f]")
+MESSAGE_MAX = 60                   # AI 留言最长字数（公屏一行放得下）
 
 SERVER_DESC_ID = "server_param_desc"
 INSPECT_DEFAULT_LIMIT = 50    # 整个背包 42 格一次列完
@@ -256,8 +261,9 @@ _COMMON_EFFECTS = (
 )
 
 
-def _components_schema() -> dict:
-    return IC.json_schema(component_registry())
+def _components_schema(exclude=()) -> dict:
+    # 附魔不在这张表里：它有专门的 enchant_add / enchant_remove（那一项是整套替换，会冲掉原有附魔）
+    return IC.json_schema(component_registry(), exclude=exclude)
 
 
 def _object(properties: dict, required=()) -> dict:
@@ -273,25 +279,30 @@ def _entries(properties: dict, required=()) -> dict:
 
 
 def _take_schema() -> dict:
-    return _entries({"slot": copy.deepcopy(_SLOT), "count": dict(_COUNT),
-                     "display_name": dict(_NAME)}, ("slot",))
+    return _entries({"id": dict(_ITEM_ID), "count": dict(_COUNT),
+                     "display_name": dict(_NAME), "from": dict(_FROM)})
 
 
 def _give_schema() -> dict:
     return _entries({
-        "id": {"type": "string", "pattern": _ID_PATTERN},
+        "id": dict(_ITEM_ID),
         "count": dict(_COUNT),
         "display_name": dict(_NAME),
-        "components": _components_schema(),
+        "components": _components_schema(("enchantments",)),
+        "enchant_add": dict(_ENCHANT_ADD_PARAM),
     }, ("id", "display_name"))
 
 
 def _modify_schema() -> dict:
+    # components 与 enchant_add / enchant_remove 至少填一样：跨字段规则，由 _modify_want 把关
     return _entries({
-        "slot": copy.deepcopy(_SLOT),
+        "id": dict(_ITEM_ID),
         "display_name": {"type": "string", "maxLength": 24},
-        "components": _components_schema(),
-    }, ("slot", "components"))
+        "components": _components_schema(("enchantments",)),
+        "enchant_add": dict(_ENCHANT_ADD_PARAM),
+        "enchant_remove": dict(_ENCHANT_REMOVE_PARAM),
+        "from": dict(_FROM),
+    })
 
 
 def _player_param() -> dict:
@@ -311,12 +322,12 @@ def _coord_param(axis: str) -> dict:
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """一个工具的声明：参数表是 JSON Schema，说明文字能从文案页取的都记 id。"""
+    """一个工具的声明：参数表是 JSON Schema，说明文字能从消息模板页取的都记 id。"""
     name: str
     label: str            # 给人看的名字（面板、通知）
-    desc_id: str          # 文案页：工具描述
+    desc_id: str          # 消息模板页：工具描述
     params: dict          # JSON Schema
-    param_desc_ids: dict  # 参数名 → 文案页条目 id；没登记的参数用 params 里的固定说明
+    param_desc_ids: dict  # 参数名 → 消息模板页条目 id；没登记的参数用 params 里的固定说明
     priced: bool          # 受 enable_actions 控制的定价工具
     pricing: str          # 面板：一句「怎么收费」
     confirm: str          # 面板：一句「有没有确认卡」
@@ -329,7 +340,6 @@ def tool_specs() -> tuple:
     """7 个工具的声明表（参数表里要嵌组件 schema，所以惰性构建一次）。"""
     global _SPECS
     if _SPECS is None:
-        gift = pricing.GIFT_KARMA
         _SPECS = (
             ToolSpec(
                 "mc_trade", "交易", "mc_trade_tool_desc",
@@ -337,15 +347,18 @@ def tool_specs() -> tuple:
                     "player": _player_param(),
                     "server": _server_param(),
                     "take": dict(_take_schema(), description=(
-                        "玩家要交出的材料，数组。每项：slot（先用 mc_inspect 查到，不要猜）、"
-                        "count（默认 1）、display_name（中文名，可省）。材料按价目表折抵这一单的花费")),
+                        "玩家要交出的材料，数组。每项：id（如 minecraft:emerald）、count（默认 1）、"
+                        "display_name（中文名，可省）；他拿在手上交的填 from: hand。槽位由插件找，不用查")),
                     "give": dict(_give_schema(), description=(
                         "要新给玩家的物品，数组。每项：id（如 minecraft:diamond_sword）、"
-                        "count（默认 1）、display_name（给玩家看的中文名，必填）、components（可选，对象）")),
+                        "count（默认 1）、display_name（给玩家看的中文名，必填）、components（可选，对象）、"
+                        "enchant_add（可选，要附上的魔）")),
                     "modify": dict(_modify_schema(), description=(
-                        "要原地修改的玩家身上的槽位，数组，数量一律 1。每项：slot、"
-                        "display_name（可省）、components（必填，对象；没写的组件保持原样，"
-                        "enchantments 是整套替换，要保留的附魔一起写）。先用 mc_inspect 查清原物品")),
+                        "要原地修改的玩家身上的物品，数组，每项一件。每项：id、from（填 hand 表示改他"
+                        "手上那件）、display_name（可省）、components（对象；没写的组件保持原样）、"
+                        "enchant_add（同名覆盖原来的等级，其余附魔不动）、enchant_remove（列进去的删掉）。"
+                        "components 与 enchant_add / enchant_remove 至少填一样。那种东西他身上只有一组、"
+                        "或者就在他手上时才认得出是哪一件")),
                 }, ("player",)),
                 {"server": SERVER_DESC_ID}, True,
                 "按价目表：给出的东西减去收下的材料，最低 0", "有"),
@@ -355,18 +368,22 @@ def tool_specs() -> tuple:
                     "player": _player_param(),
                     "server": _server_param(),
                     "decision": {"type": "string", "enum": ["accept", "reject"],
-                                 "description": "礼物填 accept，垃圾填 reject（判断标准见工具说明）"},
-                    "items": dict(_entries({
-                        "slot": copy.deepcopy(_SLOT),
-                        "count": dict(_COUNT),
-                        "display_name": dict(_NAME),
-                    }, ("display_name",)), description=(
-                        "玩家送的东西，数组。每项：display_name（中文名，必填）、"
-                        "count（默认 1）；accept 时还要填 slot（先用 mc_inspect 查到）")),
-                }, ("player", "decision", "items")),
+                                 "description": "收下填 accept，婉拒填 reject（判断标准见工具说明）"},
+                    "delta": {"type": "integer",
+                              "description": "这次他的好感怎么变：正数加、负数减，你按东西的价值定"},
+                    "message": {"type": "string", "maxLength": MESSAGE_MAX,
+                                "description": "一句话留言，跟在公屏播报后面，像你当面说的那句"},
+                    "items": {"type": "array",
+                              "items": dict(_object({
+                                  "id": dict(_ITEM_ID), "count": dict(_COUNT),
+                                  "display_name": dict(_NAME), "from": dict(_FROM)}),
+                                  additionalProperties=False),
+                              "description": (
+                                  "他送的东西，数组。每项：id、count（默认 1）、display_name（中文名，可省）；"
+                                  "他拿在主手送的不用填。婉拒时不知道是什么也要写出 display_name")},
+                }, ("player", "decision", "delta", "message")),
                 {"server": SERVER_DESC_ID}, True,
-                "收下礼物后玩家好感 +%d；拒收不花不扣" % gift,
-                "收下时有"),
+                "好感变化由 AI 定，正负都可", "无"),
             ToolSpec(
                 "mc_effect", "药水效果", "mc_effect_tool_desc",
                 _object({
@@ -424,7 +441,7 @@ def tool_specs() -> tuple:
                 "mc_command", "执行指令", "mc_command_tool_desc",
                 _object({
                     "cmd": {"type": "string"},
-                    "cost": {"type": "integer"},
+                    "cost": {"type": "integer", "minimum": 0},
                     "server": _server_param(),
                 }, ("cmd", "cost")),
                 {"server": SERVER_DESC_ID, "cmd": "mc_command_cmd_param_desc",
@@ -446,7 +463,7 @@ def spec_of(name: str) -> ToolSpec:
 
 
 def tool_texts(spec: ToolSpec, get_text) -> tuple:
-    """从文案页取一个工具的描述与参数说明：`(描述, {参数名: 说明})`。"""
+    """从消息模板页取一个工具的描述与参数说明：`(描述, {参数名: 说明})`。"""
     desc = str(get_text(spec.desc_id) or "").strip()
     param_descs = {name: str(get_text(pid) or "").strip()
                    for name, pid in spec.param_desc_ids.items()}
@@ -479,7 +496,7 @@ def build_tools(plugin, include_priced: bool = True) -> list:
 
 
 def apply_tool_texts(tool, desc: str, param_descs: dict, price_table_line: str = "") -> None:
-    """把文案页的文本装到工具对象上（就地修改，已注册的工具立刻读到新文本）。"""
+    """把消息模板页的文本装到工具对象上（就地修改，已注册的工具立刻读到新文本）。"""
     tool.description = desc.replace("{price_table}", price_table_line)
     props = (getattr(tool, "parameters", None) or {}).get("properties") or {}
     for pname, text in param_descs.items():
@@ -526,16 +543,27 @@ def _display_name(raw, at: str, required: bool = True) -> str:
     return name
 
 
-def _slot(raw, at: str) -> str:
-    slot = str(raw.get("slot") or "").strip()
-    if slot not in _SLOTS:
-        raise ToolParamError(
-            "%s 的 slot %r 不认识。可用：%s" % (at, slot, "、".join(sorted(_SLOTS))))
-    return slot
+_TAKE_KEYS = ("id", "count", "display_name", "from")
+_MODIFY_KEYS = ("id", "display_name", "components", "from", "enchant_add", "enchant_remove")
+_GIVE_KEYS = ("id", "count", "display_name", "components", "enchant_add")
+# 附魔：给新东西用 enchant_add；改已有的东西用 enchant_add / enchant_remove，由 MC 端在真物品上合并
+ENCHANT_FEATURE = "enchant_merge"          # MC 插件在 hello 里声明它，才认 modify 的附魔增删
+ENCHANT_FEATURE_SINCE = "Paper 0.1.4 / Fabric 0.0.5 / NeoForge 0.0.3"
+ENCHANT_MIN_LEVEL = 1
+ENCHANT_MAX_LEVEL = 255
+_ENCHANT_ADD_PARAM = {
+    "type": "object", "minProperties": 1,
+    "additionalProperties": {"type": "integer", "minimum": 1, "maximum": 255},
+    "description": "要附上的魔 {附魔id:等级},如 {\"sharpness\": 3}",
+}
+_ENCHANT_REMOVE_PARAM = {
+    "type": "array", "minItems": 1, "items": {"type": "string"},
+    "description": "要去掉的附魔 id,如 [\"unbreaking\"];其余附魔不动",
+}
 
 
-def _targets(value, where: str) -> list:
-    """take / modify 的条目：`{slot, count, name, components}`。"""
+def _each(value, where: str, allowed: tuple) -> list:
+    """数组参数的公共检查：必须是数组、每项是对象、没有不认识的字段。"""
     if value in (None, ""):
         return []
     if not isinstance(value, list):
@@ -545,13 +573,136 @@ def _targets(value, where: str) -> list:
         at = "%s 第 %d 项" % (where, i)
         if not isinstance(raw, dict):
             raise ToolParamError(at + "必须是对象")
-        bad = [k for k in raw if k not in ("slot", "count", "display_name", "components")]
+        bad = [k for k in raw if k not in allowed]
         if bad:
             raise ToolParamError(at + "不认识字段 %s" % ", ".join(sorted(bad)))
-        out.append({"slot": _slot(raw, at), "count": normalize_int(raw.get("count", 1), 1, 6400),
-                    "name": _display_name(raw, at, required=False),
-                    "components": raw.get("components")})
+        out.append((at, raw))
     return out
+
+
+def _hand(raw, at: str) -> bool:
+    """`from` 只认 hand（他拿在主手的那一组）。"""
+    want = str(raw.get("from") or "").strip().lower()
+    if want and want != "hand":
+        raise ToolParamError(at + "的 from 只能填 hand")
+    return want == "hand"
+
+
+def _take_want(raw, at: str, nameless: bool = False) -> dict:
+    """要收的一件：`{id?, count?, name, hand}`。槽位之后由 `item_ops` 找。"""
+    hand = _hand(raw, at)
+    item_id = str(raw.get("id") or "").strip()
+    item_id = normalize_item_id(item_id) if item_id else ""
+    name = _display_name(raw, at, required=False)
+    if not item_id and not hand:
+        if not nameless:
+            raise ToolParamError(
+                at + "要填 id（如 minecraft:emerald），或者 from 填 hand（他拿在手上的那组）")
+        if not name:
+            raise ToolParamError(at + "不知道是什么：填 id，或者写 display_name")
+    count = None if raw.get("count") in (None, "") else normalize_int(raw["count"], 1, 6400)
+    return {"id": item_id, "count": count, "name": name, "hand": hand}
+
+
+def _enchant_add(raw, at: str) -> dict:
+    """`enchant_add` → `{"minecraft:sharpness": 3}`（键补上 minecraft:，等级 1~255 的整数）。"""
+    value = raw.get("enchant_add")
+    if value in (None, {}, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ToolParamError(at + "的 enchant_add 要写成 {附魔id:等级}，如 {\"sharpness\": 3}")
+    out = {}
+    for ench, level in value.items():
+        eid = normalize_identifier(ench)              # 乱写的 id 在这里报
+        if isinstance(level, bool) or not isinstance(level, int) \
+                or not ENCHANT_MIN_LEVEL <= level <= ENCHANT_MAX_LEVEL:
+            raise ToolParamError(
+                "%s的附魔 %s 等级要写成 %d~%d 的整数，实际是 %r"
+                % (at, eid.rsplit(":", 1)[-1], ENCHANT_MIN_LEVEL, ENCHANT_MAX_LEVEL, level))
+        out[eid] = level
+    return out
+
+
+def _enchant_remove(raw, at: str) -> list:
+    """`enchant_remove` → `["minecraft:unbreaking"]`（附魔 id 的数组，去重、保序）。"""
+    value = raw.get("enchant_remove")
+    if value in (None, [], ""):
+        return []
+    if not isinstance(value, list):
+        raise ToolParamError(at + "的 enchant_remove 要写成附魔 id 的数组，如 [\"unbreaking\"]")
+    out = []
+    for ench in value:
+        eid = normalize_identifier(ench)
+        if eid not in out:
+            out.append(eid)
+    return out
+
+
+def _check_enchants(add: dict, remove: list, at: str) -> None:
+    both = sorted(set(add) & set(remove))
+    if both:
+        raise ToolParamError(at + "里 %s 既加又删：去掉其中一个"
+                             % "、".join(e.rsplit(":", 1)[-1] for e in both))
+
+
+def _reject_enchantments(components, at: str) -> None:
+    """附魔不写在 components 里：那一项是整套替换，会把原有附魔全冲掉。"""
+    if isinstance(components, dict) and "enchantments" in components:
+        raise ToolParamError(at + "的附魔请用 enchant_add / enchant_remove，不要写在 components 里"
+                                   "（那一项是整套替换，会把原有附魔全冲掉）")
+
+
+def enchant_key(eid) -> str:
+    """附魔 id 统一成带 minecraft: 的写法（定义在 item_components，nl_snapshot 也用它）。"""
+    return IC.enchant_key(eid)
+
+
+def final_enchantments(it: dict):
+    """这一件改完之后的附魔 `{id: 等级}`。没带附魔增删、或还不知道原有等级时返回 None。"""
+    add, remove = it.get("enchant_add") or {}, it.get("enchant_remove") or []
+    if not add and not remove:
+        return None
+    if it.get("before") is None:
+        return None
+    final = {enchant_key(eid): int(lv) for eid, lv in it["before"].items()}
+    for eid in remove:
+        final.pop(enchant_key(eid), None)
+    final.update(add)
+    return final
+
+
+def _modify_want(raw, at: str) -> dict:
+    """要改的一件：`{id?, name, hand, components_ir, enchant_add, enchant_remove}`。"""
+    hand = _hand(raw, at)
+    item_id = str(raw.get("id") or "").strip()
+    item_id = normalize_item_id(item_id) if item_id else ""
+    if not item_id and not hand:
+        raise ToolParamError(
+            at + "要填 id（如 minecraft:diamond_sword），或者 from 填 hand（改他手上那件）")
+    add = _enchant_add(raw, at)
+    remove = _enchant_remove(raw, at)
+    _check_enchants(add, remove, at)
+    if raw.get("components") is None and not add and not remove:
+        raise ToolParamError(at + "要填 components（改哪几项），或者 enchant_add / enchant_remove（加减附魔）")
+    ir = {}
+    if raw.get("components") is not None:
+        _reject_enchantments(raw["components"], at)
+        ir = _validate_components_ir(raw["components"])
+    return {"id": item_id, "name": _display_name(raw, at, required=False), "hand": hand,
+            "components_ir": ir, "enchant_add": add, "enchant_remove": remove}
+
+
+def normalize_message(value) -> str:
+    """AI 的留言：一行、不带 § 码与控制字符；首尾的引号去掉（引号由播报模板加）。"""
+    text = re.sub(r"§.", "", str(value if value is not None else ""))   # § 码连同后面那个字符
+    text = re.sub(r"\s+", " ", text)                  # 换行、连续空白并成一个空格
+    text = _RE_SAY_ILLEGAL.sub("", text).strip()      # 其余控制字符
+    text = text.strip('"“”「」『』').strip()
+    if not text:
+        raise ToolParamError("message 不能是空的：说一句你想让大家都看到的话")
+    if len(text) > MESSAGE_MAX:
+        raise ToolParamError("message 太长（最多 %d 字）" % MESSAGE_MAX)
+    return text
 
 
 def _items(value, where: str) -> list:
@@ -565,7 +716,9 @@ def _items(value, where: str) -> list:
         at = "%s 第 %d 项" % (where, i)
         if not isinstance(raw, dict):
             raise ToolParamError(at + "必须是对象")
-        bad = [k for k in raw if k not in ("id", "count", "display_name", "components")]
+        if "enchant_remove" in raw:
+            raise ToolParamError(at + "是新给的东西，没有附魔可删：enchant_remove 只用在 modify 里")
+        bad = [k for k in raw if k not in _GIVE_KEYS]
         if bad:
             raise ToolParamError(at + "不认识字段 %s" % ", ".join(sorted(bad)))
         entry = {"id": normalize_item_id(raw.get("id")),
@@ -573,79 +726,48 @@ def _items(value, where: str) -> list:
                  "name": _display_name(raw, at)}
         # 空对象 / 非对象 / 不认识的组件都要在发卡前报出来，不能因为 falsy 就静默丢弃。
         if raw.get("components") is not None:
+            _reject_enchantments(raw["components"], at)
             entry["components_ir"] = _validate_components_ir(raw["components"])
+        add = _enchant_add(raw, at)
+        if add:
+            # 给的新东西没有「原有附魔」：直接并进组件里，渲染与计价走原来那条路
+            entry["components_ir"] = {**(entry.get("components_ir") or {}), "enchantments": add}
         out.append(entry)
     return out
 
 
-def _no_duplicate_slots(entries, label: str) -> None:
-    slots = [e["slot"] for e in entries]
-    dup = sorted({s for s in slots if slots.count(s) > 1})
-    if dup:
-        raise ToolParamError(
-            "%s 里槽位重复：%s。同一格只能出现一次，数量合并到 count" % (label, "、".join(dup)))
+def no_slot_overlap(take: list, modify: list) -> None:
+    """挑好槽位之后：要收的格子不能再是要改的那件（收下它就改不了了）。"""
+    both = sorted({e["slot"] for e in take} & {e["slot"] for e in modify})
+    if both:
+        raise ToolParamError("要收的和要改的是同一格（%s）：去掉其中一个" % "、".join(both))
 
 
 def validate_trade(raw) -> dict:
     _check_keys(raw, "mc_trade", ("player", "server", "take", "give", "modify"))
     player = _player(raw)          # 先查最根本的：给谁
-    take = _targets(raw.get("take"), "take")
+    take = [_take_want(r, at) for at, r in _each(raw.get("take"), "take", _TAKE_KEYS)]
     give = _items(raw.get("give"), "give")
-    modify = _targets(raw.get("modify"), "modify")
-    for it in take:
-        if it.pop("components") is not None:
-            raise ToolParamError("take 的条目不写 components（那是玩家自己的东西，原样收下）")
-    for it in modify:
-        comps = it.pop("components")
-        if comps is None:
-            raise ToolParamError("modify 的条目必须给 components：说清要改哪几项")
-        it["components_ir"] = _validate_components_ir(comps)
+    modify = [_modify_want(r, at) for at, r in _each(raw.get("modify"), "modify", _MODIFY_KEYS)]
     if not give and not modify:
         raise ToolParamError("give 与 modify 至少填一个；只收玩家的东西请用 mc_gift")
-    # 槽位冲突必须在这里拒绝：MC 预校验逐条独立看，两组同槽会都通过，
-    # 执行时第一组清掉物品、第二组失败 ⇒ 交易中止但物品已扣。
-    _no_duplicate_slots(take, "take")
-    _no_duplicate_slots(modify, "modify")
-    both = sorted({e["slot"] for e in take} & {e["slot"] for e in modify})
-    if both:
-        raise ToolParamError("take 与 modify 不能是同一个槽位：%s" % "、".join(both))
-    slots = [e["slot"] for e in take] + [e["slot"] for e in modify]
-    if "weapon.mainhand" in slots:
-        hotbars = sorted({s for s in slots if s.startswith("hotbar.")})
-        if hotbars:
-            raise ToolParamError(
-                "weapon.mainhand 与 %s 是同一格，只能选一种写法" % "、".join(hotbars))
     return {"player": player, "server": _server(raw),
             "take": take, "give": give, "modify": modify}
 
 
 def validate_gift(raw) -> dict:
-    _check_keys(raw, "mc_gift", ("player", "decision", "items", "server"))
+    _check_keys(raw, "mc_gift", ("player", "decision", "delta", "message", "items", "server"))
     player = _player(raw)
     decision = str(raw.get("decision") or "").strip().lower()
     if decision not in ("accept", "reject"):
-        raise ToolParamError("decision 只能是 accept（礼物）或 reject（垃圾）")
-    value = raw.get("items")
-    if not isinstance(value, list) or not value:
-        raise ToolParamError("items 必须是非空数组")
-    items = []
-    for i, entry in enumerate(value, 1):
-        at = "items 第 %d 项" % i
-        if not isinstance(entry, dict):
-            raise ToolParamError(at + "必须是对象")
-        bad = [k for k in entry if k not in ("slot", "count", "display_name")]
-        if bad:
-            raise ToolParamError(at + "不认识字段 %s" % ", ".join(sorted(bad)))
-        item = {"slot": "", "count": normalize_int(entry.get("count", 1), 1, 6400),
-                "name": _display_name(entry, at)}
-        # reject 不动游戏：slot 填了也不看
-        if decision == "accept":
-            item["slot"] = _slot(entry, at)
-        items.append(item)
-    if decision == "accept":
-        _no_duplicate_slots(items, "items")
-    return {"player": player, "decision": decision, "items": items,
-            "server": _server(raw)}
+        raise ToolParamError("decision 只能是 accept（收下）或 reject（婉拒）")
+    delta = normalize_int(raw.get("delta"), -10 ** 6, 10 ** 6)
+    message = normalize_message(raw.get("message"))
+    # 婉拒不动游戏：不知道是什么也要能播报，所以允许只有 display_name 的条目
+    items = [_take_want(r, at, nameless=(decision == "reject"))
+             for at, r in _each(raw.get("items"), "items", _TAKE_KEYS)]
+    return {"player": player, "decision": decision, "delta": delta, "message": message,
+            "items": items, "server": _server(raw)}
 
 
 def validate_effect(raw) -> dict:
@@ -686,22 +808,86 @@ def validate_teleport(raw) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 免费工具的校验（与定价工具同一套：不认识就拒，不「尽量转」）
+# ---------------------------------------------------------------------------
+
+def validate_inspect(raw) -> dict:
+    """查背包：player 必填；slot 与 match 至少一个；limit 是 ≥1 的整数，超过上限截到上限（多要没有害处）。"""
+    _check_keys(raw, "mc_inspect", ("player", "server", "slot", "match", "limit"))
+    slot = str(raw.get("slot") or "").strip()
+    match = str(raw.get("match") or "").strip()
+    if not slot and not match:
+        raise ToolParamError("slot 与 match 至少给一个 —— 不限定范围会列出整个背包。")
+    # MC 端只认这 41 格，外加 `inventory`（整个主背包）这个别名；别的写法到了那边也是白跑一趟
+    if slot and slot != "inventory" and slot not in _SLOTS:
+        raise ToolParamError(
+            "槽位 %s 不认识：只认 weapon.mainhand / weapon.offhand / armor.head|chest|legs|feet / "
+            "hotbar.0~8 / inventory.9~35，或 inventory（整个主背包）" % slot)
+    limit = min(normalize_int(raw.get("limit", INSPECT_DEFAULT_LIMIT), 1, 10 ** 6), INSPECT_MAX_LIMIT)
+    return {"player": _player(raw), "server": _server(raw), "slot": slot, "match": match,
+            "limit": limit}
+
+
+def validate_command(raw) -> dict:
+    """手写指令：一条指令、不能为空；cost 是 0 起的整数（AI 报的，裁剪在 `commands` 里）。"""
+    _check_keys(raw, "mc_command", ("cmd", "cost", "server"))
+    cmd = str(raw.get("cmd") or "").strip().lstrip("/")
+    if not cmd:
+        raise ToolParamError("指令不能为空")
+    if "\n" in cmd or "\r" in cmd:
+        raise ToolParamError("一次只能执行一条指令（不能换行）")
+    return {"cmd": cmd, "cost": normalize_int(raw.get("cost"), 0, 10 ** 6),
+            "server": _server(raw)}
+
+
+def validate_karma(raw) -> dict:
+    """查 / 改发起者的好感：delta 是整数，0 只查询。"""
+    _check_keys(raw, "mc_karma", ("delta",))
+    return {"delta": normalize_int(raw.get("delta"), -(10 ** 6), 10 ** 6)}
+
+
+# ---------------------------------------------------------------------------
 # steps（MC 端只认这几种原子操作，check 必须排在所有 clear 之前）
 # ---------------------------------------------------------------------------
 
-def trade_steps(values: dict) -> list:
+def take_steps(entries: list) -> list:
+    """**收**（玩家 → AI）：每格先 check 后 clear。所有 check 排在所有 clear 之前（MC 端的约定）。
+
+    check 带上挑选时看到的物品 ID：从挑槽位到执行之间，那一格可能被玩家换成了别的东西，
+    MC 端据此复核（只数个数的话，换进来的钻石也会被当成绿宝石拿走）。
+    """
+    return ([{"op": "check", "slot": e["slot"], "id": e["id"], "count": e["count"],
+              "name": e["name"]}
+             for e in entries]
+            + [{"op": "clear", "slot": e["slot"], "count": e["count"], "name": e["name"]}
+               for e in entries])
+
+
+def modify_steps(entries: list) -> list:
+    """改：在原来那一格上合并组件（点名的整套替换）；附魔的增删单独带在步骤上，由 MC 端在真物品上合并。"""
     steps = []
-    for it in values["take"]:
-        steps.append({"op": "check", "slot": it["slot"], "count": it["count"], "name": it["name"]})
-    for it in values["take"]:
-        steps.append({"op": "clear", "slot": it["slot"], "count": it["count"], "name": it["name"]})
-    for it in values["modify"]:
-        it["sbt"] = _render_components(it["components_ir"], scope=it["slot"])
-        step = {"op": "modify", "slot": it["slot"], "raw": it["sbt"]}
+    for it in entries:
+        raw = _render_components(it["components_ir"], scope=it["slot"]) if it.get("components_ir") else ""
+        step = {"op": "modify", "slot": it["slot"], "raw": raw}
+        for key in ("enchant_add", "enchant_remove"):
+            if it.get(key):
+                step[key] = it[key]
         if it["name"]:
             step["name"] = it["name"]
+        # 卡片「改成」的悬停：AI 写的组件 + 合并后的最终附魔（试造回执里有原有等级时才算得出来）
+        it["sbt"] = raw
+        final = final_enchantments(it)
+        if final is not None:
+            it["sbt"] = ",".join(p for p in (
+                raw, _render_components({"enchantments": final}, scope=it["slot"])) if p)
         steps.append(step)
-    for it in values["give"]:
+    return steps
+
+
+def give_steps(entries: list) -> list:
+    """**给**（AI → 玩家）：发物品。"""
+    steps = []
+    for it in entries:
         step = {"op": "give", "item": it["id"], "count": it["count"], "name": it["name"]}
         if it.get("components_ir"):
             step["components"] = it["sbt"] = _render_components(
@@ -710,13 +896,9 @@ def trade_steps(values: dict) -> list:
     return steps
 
 
-def gift_steps(values: dict) -> list:
-    steps = []
-    for it in values["items"]:
-        steps.append({"op": "check", "slot": it["slot"], "count": it["count"], "name": it["name"]})
-    for it in values["items"]:
-        steps.append({"op": "clear", "slot": it["slot"], "count": it["count"], "name": it["name"]})
-    return steps
+def trade_steps(take: list, modify: list, give: list) -> list:
+    """一单交易的 steps：收 → 改 → 给。"""
+    return take_steps(take) + modify_steps(modify) + give_steps(give)
 
 
 # ---------------------------------------------------------------------------
@@ -729,15 +911,24 @@ def _cost_hover(cost: int) -> dict:
 
 
 def _item_view(entry: dict, keys) -> dict:
-    """卡片 / 播报里的一个物品条目。`sbt` 是渲染好的组件串，对外叫 `components`。"""
+    """卡片 / 播报里的一个物品条目。
+
+    `sbt` 是渲染好的组件串，对外叫 `components`；整包清单里带来的 `components`
+    （Paper 端有）原样带出去 —— 收完东西那一格就空了，悬停只能靠它。
+    """
     out = {}
     for k in keys:
         if k == "sbt":
             if entry.get("sbt"):
                 out["components"] = entry["sbt"]
+        elif k == "components":
+            if entry.get("components"):
+                out["components"] = entry["components"]
         elif entry.get(k):
             out[k] = entry[k]
-    if entry.get("name"):
+    # 名字只有是「真的」（AI 起的、或物品自己改过名）才发：拿 ID 兜底的名字发过去，
+    # MC 端会把它当 AI 起的名字显示，物品自己的本地化名就没机会出场了。
+    if entry.get("name") and entry.get("named", True):
         out["name"] = entry["name"]
     return out
 
@@ -760,13 +951,6 @@ def trade_card(values: dict, cost: int) -> dict:
         card["cost_value"] = cost
     card.update(_cost_hover(cost))
     return card
-
-
-def gift_card(values: dict) -> dict:
-    return {"title": "礼物", "confirm_hover": "收下,好感 +%d" % pricing.GIFT_KARMA,
-            "cancel_hover": "婉拒,无消耗",
-            "lines": [{"label": "收下", "items": [
-                _item_view(it, ("slot", "count")) for it in values["items"]]}]}
 
 
 def format_duration(seconds) -> str:
@@ -897,28 +1081,30 @@ def teleport_plan(values: dict, pos, located=None) -> dict:
 # 完成播报：同一段内容既给群里的纯文本，也给公屏带物品悬停的结构化部件
 # ---------------------------------------------------------------------------
 
-def trade_segments(values: dict, cost: int) -> list:
+def trade_segments(take: list, give: list, modify: list, cost: int) -> list:
     """交易的播报内容：`[("text", 文本) | ("items", 条目)]`。
 
     文字段不带首尾空格，与物品之间的那个空格由 `segments_text` 统一补。
+    收下的东西带着整包清单里的真实 ID：播报时那一格已经空了，悬停不能再靠槽位。
     """
     segs = []
-    if values["take"]:
+    if take:
         segs += [("text", "交出"),
-                 ("items", [_item_view(it, ("slot", "count")) for it in values["take"]])]
-    if values["give"]:
+                 ("items", [_item_view(it, ("id", "count", "components")) for it in take])]
+    if give:
         segs += [("text", ",获得" if segs else "获得"),
-                 ("items", [_item_view(it, ("id", "count", "sbt")) for it in values["give"]])]
-    if values["modify"]:
+                 ("items", [_item_view(it, ("id", "count", "sbt")) for it in give])]
+    if modify:
         segs += [("text", ",修改了" if segs else "修改了"),
-                 ("items", [_item_view(it, ("slot",)) for it in values["modify"]])]
+                 ("items", [_item_view(it, ("id",)) for it in modify])]
     if cost:
         segs.append(("text", ",花费 %d 好感" % cost))
     return segs
 
 
-def gift_segments(values: dict) -> list:
-    return [("items", [_item_view(it, ("slot", "count")) for it in values["items"]])]
+def gift_segments(items: list) -> list:
+    """送礼的播报内容：收下的带真实 ID（悬停），婉拒的可能只有名字。"""
+    return [("items", [_item_view(it, ("id", "count", "components")) for it in items])]
 
 
 _SLOT_LABELS = {
@@ -944,7 +1130,9 @@ def slot_label(slot: str) -> str:
 
 
 def _item_text(entry: dict) -> str:
-    name = (entry.get("name") or entry.get("id")
+    # 没有真名字的条目（`_item_view` 不把 ID 兜底的名字发出去）在这里按 ID 的短名读：
+    # 「⌜diamond⌝」，给 AI 和群友看已经够用
+    name = (entry.get("name") or str(entry.get("id") or "").rsplit(":", 1)[-1]
             or (slot_label(entry["slot"]) if entry.get("slot") else "") or "?")
     out = "⌜%s⌝" % name
     # 数量总是写出来（×1 也写）：读的人不用猜「没写数量是一个还是若干」。

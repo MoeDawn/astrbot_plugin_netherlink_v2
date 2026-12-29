@@ -89,17 +89,23 @@ async def bench() -> dict:
         result["audit_flush_ms"] = (time.perf_counter() - t1) * 1000
         result["audit_total_ms"] = result["audit_append_ms"] + result["audit_flush_ms"]
 
-    # 3) 动作目录解析（旧实现每次读盘 + YAML；新实现按文件戳缓存）
-    import actions as acts
+    # 3) 工具层准备。旧实现 = 读目录 + YAML 解析（注册时做一次）；v2 第五轮起没有目录，
+    #    对应的是「造 7 个工具」（注册 / 热重载时做）。两边不是同一件事，只各自看量级。
+    if IMPL == "old":
+        import actions as acts
 
-    p.actions.ensure_actions_file(p.actions.actions_path())
-    t0 = time.perf_counter()
-    for _ in range(200):
-        if IMPL == "old":
+        p.actions.ensure_actions_file(p.actions.actions_path())
+        t0 = time.perf_counter()
+        for _ in range(200):
             acts.load_actions(str(p.actions.actions_path()))
-        else:
-            acts.load_actions_cached(str(p.actions.actions_path()))
-    result["actions_total_ms"] = (time.perf_counter() - t0) * 1000
+        result["actions_total_ms"] = (time.perf_counter() - t0) * 1000
+    else:
+        import mc_tools
+
+        t0 = time.perf_counter()
+        for _ in range(200):
+            mc_tools.build_tools(None)
+        result["tools_build_ms"] = (time.perf_counter() - t0) * 1000
 
     # 4) 5 个群扇出（旧实现逐个 await；新实现 gather 并行）
     class Ctx:

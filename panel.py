@@ -17,6 +17,7 @@
 """
 
 import re
+from datetime import datetime
 
 from astrbot.api import logger
 
@@ -191,6 +192,87 @@ def audit_view(records: list, query: str = "") -> list:
     return out
 
 
+# 一条指令的结局事件（审计里 `event` 的取值）。`request` 是发出那一条，`action` 是工具结算，都不在此列。
+_AUDIT_OUTCOMES = ("success", "failed", "rejected")
+# 没有 `id` 的旧记录（2026-12-28 之前写的）按「同发起者 + 同指令 + 同服务器 + 这么多秒内」配对。
+_AUDIT_PAIR_WINDOW = 60.0
+
+
+def _audit_ts(value):
+    """审计时间戳 → datetime；认不出来返回 None（配对时退回「只看先后」）。"""
+    try:
+        return datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def merge_audit(records: list) -> list:
+    """同一条指令的多条审计记录合成一行（**保持入参顺序**，入参应是新的在前）。
+
+    一条指令在 audit.jsonl 里是两条：发出时 `request`，结束时 `success` / `failed` / `rejected`
+    之一。面板一行一条指令——否则每条指令都显示两遍（2026-12-28 用户截图）。
+    · 合并行以**结局那条**为准（它的 spent / note 才是对的），放在结局那条的位置；发出时间
+      放进 `start_ts`，前端只在悬停里显示；
+    · 只有 `request` 没有结局（中途崩溃 / 重启，或结局在读取范围之外）→ 原样保留，`event`
+      仍是 `request`，前端显示成「已发出·无结果」；
+    · 带 `id` 的按 id 配对（2026-12-28 起 commands.py 给同一条指令的记录同一个 id）；没有 `id`
+      的旧记录按「同发起者 + 同指令 + 同服务器、结局在发出之后 `_AUDIT_PAIR_WINDOW` 秒内」配对，
+      配不上的原样保留；
+    · `action`（工具结算）等其它事件不参与合并。
+    ⚠️ 返回的是浅拷贝，不动入参。
+    """
+    recs = [r for r in (records or []) if isinstance(r, dict)]
+    n = len(recs)
+    merged_at = {}        # 结局那条的位置 → 合并后的行
+    absorbed = set()      # 被合并掉的 request 位置
+
+    def pair(req_i, res_i):
+        row = dict(recs[res_i])
+        if recs[req_i].get("ts"):
+            row["start_ts"] = recs[req_i]["ts"]
+        merged_at[res_i] = row
+        absorbed.add(req_i)
+
+    # 1) 带 id 的：同 id 里最新的那条结局配那条 request
+    by_id = {}
+    for i, r in enumerate(recs):
+        rid = r.get("id")
+        if isinstance(rid, str) and rid:
+            by_id.setdefault(rid, []).append(i)
+    for idxs in by_id.values():
+        req = next((i for i in idxs if recs[i].get("event") == "request"), None)
+        res = next((i for i in idxs if recs[i].get("event") in _AUDIT_OUTCOMES), None)
+        if req is not None and res is not None:
+            pair(req, res)
+
+    # 2) 没有 id 的旧记录：从旧到新扫，结局找最近一条还没配对的、同发起者同指令同服务器的 request
+    pending = []         # 还没配对的 request 位置，旧的在前
+    for i in range(n - 1, -1, -1):
+        r = recs[i]
+        if r.get("id"):
+            continue
+        if r.get("event") == "request":
+            pending.append(i)
+            continue
+        if r.get("event") not in _AUDIT_OUTCOMES:
+            continue
+        for j in range(len(pending) - 1, -1, -1):
+            q = recs[pending[j]]
+            if (q.get("initiator"), q.get("cmd"), q.get("server")) != (
+                    r.get("initiator"), r.get("cmd"), r.get("server")):
+                continue
+            t0, t1 = _audit_ts(q.get("ts")), _audit_ts(r.get("ts"))
+            if t0 is not None and t1 is not None and not (
+                    0.0 <= (t1 - t0).total_seconds() <= _AUDIT_PAIR_WINDOW):
+                continue
+            pair(pending[j], i)
+            del pending[j]
+            break
+
+    return [merged_at[i] if i in merged_at else dict(recs[i])
+            for i in range(n) if i not in absorbed]
+
+
 # `list` 指令回执里那一行的判据。
 #
 # 🔴 这条正则的**每一段都是实测出来的**，不是照直觉写的：
@@ -336,6 +418,52 @@ def quick_commands_view(entries) -> list:
     return out
 
 
+# 面板里最多存多少条快捷指令（按钮太多页面没法看，也防止把配置文件撑大）
+QUICK_COMMAND_LIMIT = 50
+# (字段, 报错时的叫法, 最多几个字)：名字是按钮上的字，指令是一条命令，服务器是一个名字
+QUICK_COMMAND_FIELD_LIMITS = (("name", "名字", 40), ("cmd", "指令", 600), ("server", "服务器", 80))
+
+
+def quick_command_items(items) -> tuple:
+    """面板提交的 `[{name, cmd, server}, …]` → `(["名称|指令|服务器", …], 一句错误文案或 None)`。
+
+    面板上「添加 / 删除」之后把**整个列表**送回来（`commands/save`），这里把它拼回配置项的字符串形态——
+    配置项的形态不变（`quick_commands` 还是 `名称|指令|服务器` 的列表），面板与手改配置文件两条路
+    看到的是同一份数据，`quick_commands_view` 也仍是唯一的解析入口。
+
+    ⚠️ 全部校验通过才动手：一条不合格就整批不收，报错点名第几条、哪个字段。
+    ⚠️ 指令开头的斜杠去掉（控制台不需要它）。竖线是分隔符，任何一格都不能有（全角的也算）。
+    ⚠️ 服务器段留空时只拼 `名称|指令`——不留一个空的第三段，配置文件里好看，解析结果相同。
+    """
+    if not isinstance(items, list):
+        return [], "请求体必须是 {items: [{name, cmd, server}, …]}"
+    if len(items) > QUICK_COMMAND_LIMIT:
+        return [], "快捷指令最多 %d 条，现在 %d 条" % (QUICK_COMMAND_LIMIT, len(items))
+    out = []
+    for no, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            return [], "第 %d 条不是 {name, cmd, server} 这样的对象" % no
+        parts = []
+        for key, label, limit in QUICK_COMMAND_FIELD_LIMITS:
+            value = item.get(key, "")
+            value = "" if value is None else value
+            if not isinstance(value, str):
+                return [], "第 %d 条的%s不是文字" % (no, label)
+            value = value.replace("｜", "|").strip()
+            if "|" in value:
+                return [], "第 %d 条的%s里不能有竖线（竖线是配置项里的分隔符）" % (no, label)
+            if key == "cmd":
+                value = value.lstrip("/")
+            if key != "server" and not value:
+                return [], "第 %d 条缺%s" % (no, label)
+            if len(value) > limit:
+                return [], "第 %d 条的%s太长（最多 %d 字）" % (no, label, limit)
+            parts.append(value)
+        name, cmd, server = parts
+        out.append("|".join([name, cmd] + ([server] if server else [])))
+    return out, None
+
+
 def _type_label(value) -> str:
     """参数类型的展示：`["integer", "string"]` → `integer|string`。"""
     if isinstance(value, list):
@@ -356,8 +484,8 @@ def actions_view(specs, registered: dict, enabled: bool, error: str = "",
     """AI 游戏工具列表 → 面板展示用（只读）。
 
     工具是代码里声明好的（`mc_tools.tool_specs()`），面板只负责摆出来：名字、
-    用途、怎么收费、有没有确认卡、现在有没有注册上。说明文字与价目表在「文案」页改。
-    `descs` 是 `{工具名: 文案页里的描述}`，取第一行当用途——管理员改了说明，这里跟着变。
+    用途、怎么收费、有没有确认卡、现在有没有注册上。说明文字与价目表在「消息模板」页改。
+    `descs` 是 `{工具名: 消息模板页里的描述}`，取第一行当用途——管理员改了说明，这里跟着变。
 
     🔴 **为什么要把 `error` 也带上**：注册失败时 AI 会说「没有这个工具」，与
     「没开」长得一样 —— 只记一条 ERROR 的话，面板上什么都看不见（2026-10-11 真机教训）。

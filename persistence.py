@@ -207,7 +207,10 @@ class AuditLog:
                 self._disk_lines = len(
                     [ln for ln in raw.split(b"\n") if ln.strip()]
                 )
-            for rec in audit_mod.read_audit(self.path, self.max_entries):
+            # 按时间顺序（旧 → 新）入队，与运行期 append 的方向一致：`read()` 靠反转得出「新的在前」。
+            # 以前照 read_audit 的「新的在前」原样塞，重启后旧记录那一段就正好反过来
+            # （2026-12-28 真机截图：重启后表里旧的在前，新记录接在后面又是新的在前）。
+            for rec in reversed(audit_mod.read_audit(self.path, self.max_entries)):
                 self._recent.append(rec)
         except Exception as e:
             logger.warning(f"NetherLink: 读取审计日志失败（忽略）: {e}")

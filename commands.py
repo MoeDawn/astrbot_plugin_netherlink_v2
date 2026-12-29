@@ -144,9 +144,11 @@ class CommandRunner:
             spend = clamp_cost(cost, self.plugin.settings.max_command_cost)
             cur = 0
             key = self.plugin.karma.identity_key(source, initiator, qq)
+            # 这条指令的审计 id：发出与结局两条记录共用，面板据此合成一行（panel.merge_audit）
+            aid = uuid.uuid4().hex[:12]
 
             self._audit(
-                "request", source=source, initiator=initiator, qq=qq or "",
+                "request", id=aid, source=source, initiator=initiator, qq=qq or "",
                 server=server_id or "auto", cmd=cmd, quoted=spend, spent=0,
                 note="",
             )
@@ -158,7 +160,7 @@ class CommandRunner:
                         f"现有 {cur}: {cmd}"
                     )
                     self._audit(
-                        "rejected", source=source, initiator=initiator,
+                        "rejected", id=aid, source=source, initiator=initiator,
                         qq=qq or "", server=server_id or "auto", cmd=cmd,
                         quoted=spend, spent=0,
                         note=f"好感不足（需要 {spend} 现有 {cur}）",
@@ -172,7 +174,7 @@ class CommandRunner:
             try:
                 if not self.plugin.transport.connected():
                     self._audit(
-                        "failed", source=source, initiator=initiator,
+                        "failed", id=aid, source=source, initiator=initiator,
                         qq=qq or "", server=server_id or "auto", cmd=cmd,
                         quoted=spend, spent=0, note="MC 未连接",
                     )
@@ -198,7 +200,7 @@ class CommandRunner:
                     reason = "服务器回报执行失败"
                 if failure is not None:
                     self._audit(
-                        "failed", source=source, initiator=initiator,
+                        "failed", id=aid, source=source, initiator=initiator,
                         qq=qq or "", server=server_id or "auto", cmd=cmd,
                         quoted=spend, spent=0, note=reason,
                     )
@@ -224,7 +226,7 @@ class CommandRunner:
                     f"指令={cmd}"
                 )
                 self._audit(
-                    "success", source=source, initiator=initiator,
+                    "success", id=aid, source=source, initiator=initiator,
                     qq=qq or "", server=server_id or "auto", cmd=cmd,
                     quoted=spend, spent=spend, note="",
                 )

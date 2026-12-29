@@ -18,7 +18,7 @@ from astrbot.api import logger
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 try:
-    from . import audit, bindings, defaults
+    from . import audit, bindings, defaults, handoff
     from .nl_config import (
         _flatten,
         _parse_csv,
@@ -31,6 +31,7 @@ except ImportError:  # 插件以顶层模块方式加载时
     import audit
     import bindings
     import defaults
+    import handoff
     from nl_config import (
         _flatten,
         _parse_csv,
@@ -57,6 +58,12 @@ DEFAULT_SERVER_DISPLAY = "MC"
 # 期间连回来的，上下线都不播（MC 端的重连退避是 3 → 6 → 10 秒，之后每 10 秒一次）。
 # 改这个数要同步配置页提示与文案页说明（守卫 test_docs_follow_the_offline_delay）。
 SERVER_OFFLINE_CONFIRM_DELAY = 30.0
+
+# 交接条宽限期（秒）——插件重载 / AstrBot 重启后，这段时间内连回来的服务器不播「已连接」：
+# 群友没见过它断开（卸载时本来就不播「已断开」，见 Dispatcher.schedule_offline_broadcast）。
+# MC 端的重连退避最长 10 秒，AstrBot 重启一般几十秒，120 秒足够宽。
+# 改这个数要同步 README「服务器状态」的说明与配置页提示（守卫 test_docs_follow_the_grace）。
+HANDOFF_GRACE = 120.0
 
 
 class Settings:
@@ -164,6 +171,7 @@ class Settings:
         self.prompt_path: Path = self.karma_dir / "prompts.json"
         self.bindings_path: Path = bindings.bindings_path(self.data_dir)
         self.audit_path: Path = audit.audit_path(self.data_dir)
+        self.handoff_path: Path = handoff.handoff_path(self.data_dir)
 
         # ---- 启动诊断（只报一次）----
         self._log_parsed_config()

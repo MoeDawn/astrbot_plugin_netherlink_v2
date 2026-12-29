@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -49,6 +50,7 @@ try:
     from . import defaults
     from . import mc_tools
     from . import panel
+    from . import settings
     from .prompt_store import PromptValidationError
 except ImportError:  # 插件以顶层模块方式加载时
     import audit
@@ -56,19 +58,42 @@ except ImportError:  # 插件以顶层模块方式加载时
     import defaults
     import mc_tools
     import panel
+    import settings
     from prompt_store import PromptValidationError
 
 # 快捷指令配置项的**唯一**解析入口（阶段一外移到 nl_config.py）——展示与下发
 # 两条路由必须看到同一份、同序的列表。
 try:
-    from .nl_config import _quick_command_entries, config_get
+    from .nl_config import (
+        _quick_command_entries,
+        config_changes,
+        config_get,
+        config_set,
+        config_unset,
+        config_view,
+        load_schema,
+    )
 except ImportError:  # 插件以顶层模块方式加载时
-    from nl_config import _quick_command_entries, config_get
+    from nl_config import (
+        _quick_command_entries,
+        config_changes,
+        config_get,
+        config_set,
+        config_unset,
+        config_view,
+        load_schema,
+    )
 
 
 # 面板一次最多回多少条审计。显式写出来（而不是依赖 `read_audit` 的默认值），
 # 是因为面板要**夹**这个数：`?limit=` 是外部输入，不夹就会被 `<=0` 弄成空表。
 PANEL_AUDIT_LIMIT = 100
+
+# 面板保存配置后隔多久重载插件：先把这次请求的响应送回去，再动手（见 _schedule_reload）。
+CONFIG_RELOAD_DELAY = 0.8
+
+# config_get 的「本来就没有这一项」：退回原值时要把它删掉，而不是写一个 null 进去。
+_MISSING = object()
 
 
 def _panel_unavailable() -> dict:
@@ -164,7 +189,7 @@ def _panel_qq_number(raw) -> str:
 
 
 class PanelApi:
-    """管理面板 Web API：19 条路由的 handler + 2 个面板内部解析方法。
+    """管理面板 Web API：21 条路由的 handler + 2 个面板内部解析方法。
 
     ⚠️ 构造顺序要求：插件的 `__init__` 要**在 `self.karma` 设好之后**构造本服务
     （面板 handler 依赖 `plugin.karma.*` / `plugin.bindings.*`）。本服务只存引用、
@@ -191,6 +216,9 @@ class PanelApi:
         self.json_response = getattr(mod, "json_response", None)
         self.error_response = getattr(mod, "error_response", None)
         self.request = getattr(mod, "request", None)
+        # 每任插件实例一个新编号：面板保存配置后靠「编号变没变」判断插件是否重载完。
+        self.instance_id = uuid.uuid4().hex[:12]
+        self._reload_task = None
 
     # ------------------------------------------------------------------
     # 入参归一（面板边界）
@@ -592,7 +620,138 @@ class PanelApi:
             ))
         except Exception as e:
             logger.error(f"NetherLink: 面板读取配置诊断失败: {e}")
-            return self.error_response("读取配置诊断失败")
+            return self.error_response("读取解析结果失败")
+
+    # ------------------------------------------------------ 配置项（「配置」页签）
+
+    def _config_get(self, key: str, default=None):
+        return config_get(self.plugin.config, key, default)
+
+    def _reload_supported(self) -> bool:
+        """这版 AstrBot 能不能让插件自己热重载（`Context.reload_star`，4.30.4 起）。"""
+        return callable(getattr(self.plugin.context, "reload_star", None))
+
+    def _schedule_reload(self) -> str:
+        """等这次请求的响应送回去之后，让 AstrBot 重载本插件。返回 scheduled / unsupported。
+
+        ⚠️ **不能在 handler 里就地 await 重载**：重载的第一步就是 terminate 掉发出这次
+        请求的插件实例——响应还没写出去，WebSocket 服务端先被关了，面板上只看到一句
+        「网络错误」。所以挂一个延迟任务，由它在响应之后动手。
+        ⚠️ 走的是 AstrBot 官方的 `Context.reload_star`（4.30.4 起），与 WebUI 插件页的
+        「重载」按钮同一条路（`PluginManager.reload`）：新实例重新注册面板路由（同名
+        同方法的路由被原地替换），游戏侧平台适配器由 on_plugin_loaded 钩子重绑。
+        """
+        if not self._reload_supported():
+            return "unsupported"
+
+        async def _reload() -> None:
+            await asyncio.sleep(CONFIG_RELOAD_DELAY)
+            try:
+                ok, error = await self.plugin.context.reload_star(settings.PLUGIN_NAME)
+            except Exception as e:
+                logger.error(f"NetherLink: 面板保存配置后重载插件失败: {e}")
+                return
+            if not ok:
+                logger.error(
+                    f"NetherLink: 面板保存配置后重载插件失败: {error or '未知错误，请看日志'}"
+                )
+
+        self._reload_task = asyncio.ensure_future(_reload())
+        return "scheduled"
+
+    async def _save_config_file(self) -> None:
+        """把配置写盘：有官方的异步写回就用它（自带快照与串行化），没有就同步写。"""
+        config = self.plugin.config
+        async_save = getattr(config, "save_config_async", None)
+        if callable(async_save):
+            await async_save()
+        else:
+            config.save_config()
+
+    async def api_config(self):
+        """GET 配置项：按 `_conf_schema.json` 分组列出，带当前值、默认值、是否已改过。
+
+        `instance` 是这一任插件实例的编号。面板保存配置后反复读这一条，编号变了
+        就说明插件已经按新配置重载完（保存 → 重载是异步的，见 `api_config_save`）。
+        ⚠️ 给的是**配置文件里现在的值**，不是 `Settings` 解析后的：多数项在插件构造时
+        定型，改了要重载才生效——面板正是为此在保存后触发重载。
+        ⚠️ 好感记录（`karma_records`）不在这里：它是原始 JSON，在「好感度」页按记录改。
+        """
+        if not self.available:
+            return _panel_unavailable()
+        try:
+            schema = load_schema()
+            if not schema:
+                return self.error_response("读不到 _conf_schema.json，配置页没法显示")
+            data = config_view(schema, self._config_get)
+            data["instance"] = self.instance_id
+            data["reload_supported"] = self._reload_supported()
+            return self.json_response(data)
+        except Exception as e:
+            logger.error(f"NetherLink: 面板读取配置项失败: {e}")
+            return self.error_response("读取配置项失败")
+
+    async def api_config_save(self):
+        """POST 保存配置项。body：`{values: {配置项键: 值}}`，只带改过的项。
+
+        全部校验通过才动手；写盘失败时把内存里的值退回去——绝不留下「内存新、
+        文件旧」的半截状态（热路径上现读的几个开关会按新值跑，重启后又变回去）。
+        写盘成功后**先回响应、再延迟重载插件**（见 `_schedule_reload`）。
+        """
+        if not self.available:
+            return _panel_unavailable()
+        try:
+            body = await self.request.json(default={})
+            values = body.get("values") if isinstance(body, dict) else None
+            if not isinstance(values, dict):
+                return self.error_response("请求体必须是 {values: {配置项: 值}}")
+            schema = load_schema()
+            if not schema:
+                return self.error_response("读不到 _conf_schema.json，配置没法保存")
+            changes, reason = config_changes(schema, values, self._config_get)
+            if reason:
+                return self.error_response("没有保存：" + reason)
+            if not changes:
+                return self.json_response({
+                    "changed": 0,
+                    "saved": [],
+                    "reload": "skipped",
+                    "instance": self.instance_id,
+                    "message": "没有改动，不用保存",
+                })
+            before = {key: self._config_get(key, _MISSING) for key, _value in changes}
+            for key, value in changes:
+                config_set(self.plugin.config, key, value)
+            try:
+                await self._save_config_file()
+            except Exception as e:
+                for key, value in before.items():
+                    if value is _MISSING:
+                        config_unset(self.plugin.config, key)
+                    else:
+                        config_set(self.plugin.config, key, value)
+                logger.error(f"NetherLink: 面板保存配置项失败（已退回原值）: {e}")
+                return self.error_response(
+                    "没有保存：配置文件写入失败，请检查数据目录的权限与磁盘空间")
+            # 别处延迟写回的（好感记录等）先落盘：重载会按文件重建插件实例
+            await self.plugin.persist.flush()
+            saved = [key for key, _value in changes]
+            reload_mode = self._schedule_reload()
+            message = ("已保存 %d 项，插件重载后生效" % len(saved)
+                       if reload_mode == "scheduled" else
+                       "已保存 %d 项。当前 AstrBot 版本不支持插件自己热重载，"
+                       "请到插件页重载一次 NetherLink 才会生效" % len(saved))
+            logger.info("NetherLink: 面板保存了配置项: %s" % ", ".join(saved))
+            return self.json_response({
+                "changed": len(saved),
+                "saved": saved,
+                "reload": reload_mode,
+                "instance": self.instance_id,
+                "message": message,
+            })
+        except Exception as e:
+            logger.error(f"NetherLink: 面板保存配置项失败: {e}")
+            return self.error_response("保存配置项失败")
 
     async def api_actions(self):
         """GET AI 游戏工具列表（含注册错误）。
@@ -690,22 +849,22 @@ class PanelApi:
             return self.error_response("读取在线玩家失败")
 
     async def api_audit(self):
-        """GET 指令审计（最近 N 条，**新的在前**；可选 `?q=` 过滤）。
+        """GET 指令审计（最近 N 条**指令**，一行一条、**新的在前**；可选 `?q=` 过滤）。
 
         ⚠️ `?limit=` 经 `_panel_limit` 夹过：非法值回退默认、`<=0` 回退默认
         （`read_audit` 对 `<=0` 直接返回空表，照单全收会让面板莫名清空）。
+        ⚠️ 一条指令在审计里是两条记录（发出 + 结局），所以读 2×limit 条原始记录再合并
+        （`panel.merge_audit`），过滤后截到 limit 行——limit 的含义是「多少条指令」。
         ⚠️ 过滤在**整形层**做（`panel.audit_view`），不在这里筛——面板的筛选
         规则要能脱离 AstrBot 单测。
         """
         if not self.available:
             return _panel_unavailable()
         try:
-            records = self.plugin.audit_log.read(
-                self._panel_limit(audit.AUDIT_MAX_ENTRIES)
-            )
-            return self.json_response(
-                panel.audit_view(records, self._panel_query("q"))
-            )
+            limit = self._panel_limit(audit.AUDIT_MAX_ENTRIES)
+            records = self.plugin.audit_log.read(min(limit * 2, audit.AUDIT_MAX_ENTRIES))
+            rows = panel.audit_view(panel.merge_audit(records), self._panel_query("q"))
+            return self.json_response(rows[:limit])
         except Exception as e:
             logger.error(f"NetherLink: 面板读取指令审计失败: {e}")
             return self.error_response("读取指令审计失败")
@@ -723,6 +882,18 @@ class PanelApi:
             _quick_command_entries(config_get(self.plugin.config, "quick_commands"))
         )
 
+    def _known_server_names(self) -> list:
+        """配置里 ws_ports 冒号前面的显示名，去重、保序；没写显示名的端口不算。
+
+        给「添加快捷指令」的提示用：那一格要填的就是这些名字（或那台服的上报名）。只认配置，
+        不看在不在线——离线的服也该能预先配好指令。
+        """
+        out = []
+        for name, _port in getattr(self.plugin, "ws_bindings", None) or ():
+            if name and name not in out:
+                out.append(name)
+        return out
+
     async def api_commands(self):
         """GET 快捷指令按钮列表 + **安全说明**。
 
@@ -738,6 +909,9 @@ class PanelApi:
             return self.json_response({
                 "commands": self.quick_commands(),
                 "security_note": panel.QUICK_COMMAND_SECURITY_NOTE,
+                # 添加表单的提示用：配置里有哪些服务器、最多几条（2026-12-28，第十七轮）
+                "servers": self._known_server_names(),
+                "limit": panel.QUICK_COMMAND_LIMIT,
             })
         except Exception as e:
             logger.error(f"NetherLink: 面板读取快捷指令失败: {e}")
@@ -807,7 +981,49 @@ class PanelApi:
             logger.error(f"NetherLink: 面板执行快捷指令失败: {e}")
             return self.error_response("执行快捷指令失败")
 
-    # ------------------------------------------------- 文案（提示词与消息模板）
+    async def api_commands_save(self):
+        """POST 整表保存快捷指令。body：`{items: [{name, cmd, server}, …]}`。
+
+        面板上添加 / 删除之后把**现在列表里的全部**送回来（不是「加一条」「删一条」两个接口）：
+        一个接口一种语义，删除就不用再传序号——序号在坏条目被跳过后会前移，按它删有删错条的风险。
+        ⚠️ 配置项的形态不变：校验与拼接全在 `panel.quick_command_items`（纯函数），写回去的仍是
+        `名称|指令|服务器` 的字符串列表，手改配置文件的老路照旧能走。
+        ⚠️ 全部校验通过才动配置；写盘失败把内存里的值退回去（同 `api_config_save`），绝不留「内存新、
+        文件旧」的半截状态。
+        ⚠️ **不重载插件**：`quick_commands()` 每次请求都现读配置，保存完下一次点击就是新的。
+        """
+        if not self.available:
+            return _panel_unavailable()
+        try:
+            body = await self.request.json(default={})
+            items = body.get("items") if isinstance(body, dict) else None
+            if not isinstance(items, list):
+                return self.error_response("请求体必须是 {items: [{name, cmd, server}, …]}")
+            entries, reason = panel.quick_command_items(items)
+            if reason:
+                return self.error_response("没有保存：" + reason)
+            before = config_get(self.plugin.config, "quick_commands", _MISSING)
+            config_set(self.plugin.config, "quick_commands", entries)
+            try:
+                await self._save_config_file()
+            except Exception as e:
+                if before is _MISSING:
+                    config_unset(self.plugin.config, "quick_commands")
+                else:
+                    config_set(self.plugin.config, "quick_commands", before)
+                logger.error(f"NetherLink: 面板保存快捷指令失败（已退回原值）: {e}")
+                return self.error_response(
+                    "没有保存：配置文件写入失败，请检查数据目录的权限与磁盘空间")
+            return self.json_response({
+                "commands": self.quick_commands(),
+                "saved": len(entries),
+                "message": "已保存，立即生效",
+            })
+        except Exception as e:
+            logger.error(f"NetherLink: 面板保存快捷指令失败: {e}")
+            return self.error_response("保存快捷指令失败")
+
+    # ---------------------------------------------- 消息模板（提示词与文案）
 
     def _prompt_args(self, payload, need_text: bool):
         """从 body 取 `{id, text?}`。合法返回 `(id, text)`，不合法返回一句错误文案。"""
@@ -815,7 +1031,7 @@ class PanelApi:
             return "请求体必须是 JSON 对象"
         pid = payload.get("id")
         if not isinstance(pid, str) or pid not in defaults.PROMPT_SPEC_BY_ID:
-            return "未知的文案 id"
+            return "未知的条目 id"
         text = payload.get("text")
         if text is None and not need_text:
             return (pid, None)
@@ -838,8 +1054,8 @@ class PanelApi:
                 "path": str(store.path),
             })
         except Exception as e:
-            logger.error(f"NetherLink: 面板读取文案失败: {e}")
-            return self.error_response("读取文案失败")
+            logger.error(f"NetherLink: 面板读取消息模板失败: {e}")
+            return self.error_response("读取消息模板失败")
 
     async def api_prompts_save(self):
         """POST 保存一条文案并立即生效。body：`{id, text}`；校验不过时原值不动。"""
@@ -863,8 +1079,8 @@ class PanelApi:
                 "message": "已保存，下一轮对话即生效",
             })
         except Exception as e:
-            logger.error(f"NetherLink: 面板保存文案失败: {e}")
-            return self.error_response("保存文案失败")
+            logger.error(f"NetherLink: 面板保存消息模板失败: {e}")
+            return self.error_response("保存消息模板失败")
 
     async def api_prompts_reset(self):
         """POST 恢复默认。body：`{id?}`——缺省时全部恢复。
@@ -880,7 +1096,7 @@ class PanelApi:
             if pid is not None and (
                     not isinstance(pid, str)
                     or pid not in defaults.PROMPT_SPEC_BY_ID):
-                return self.error_response("未知的文案 id")
+                return self.error_response("未知的条目 id")
             self.plugin.prompts.reset(pid)
             await self.plugin.persist.flush()
             return self.json_response({
@@ -889,8 +1105,8 @@ class PanelApi:
                 "message": "已全部恢复默认" if pid is None else "已恢复默认",
             })
         except Exception as e:
-            logger.error(f"NetherLink: 面板恢复默认文案失败: {e}")
-            return self.error_response("恢复默认文案失败")
+            logger.error(f"NetherLink: 面板恢复默认消息模板失败: {e}")
+            return self.error_response("恢复默认失败")
 
     async def api_prompts_preview(self):
         """POST 用示例值渲染一条文案（不保存）。body：`{id, text?}`，text 缺省用当前值。"""
@@ -909,5 +1125,5 @@ class PanelApi:
                 ),
             })
         except Exception as e:
-            logger.error(f"NetherLink: 面板预览文案失败: {e}")
-            return self.error_response("预览文案失败")
+            logger.error(f"NetherLink: 面板预览消息模板失败: {e}")
+            return self.error_response("预览失败")

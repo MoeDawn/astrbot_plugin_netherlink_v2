@@ -599,7 +599,13 @@ def _component_node(defn: ComponentDef) -> dict:
     return node
 
 
-def json_schema(reg: dict) -> dict:
+def enchant_key(eid) -> str:
+    """附魔 id 统一成带 minecraft: 的写法（MC 回报的键、AI 写的键可能一个带前缀一个不带）。"""
+    s = str(eid or "").strip().lower()
+    return s if ":" in s else "minecraft:" + s
+
+
+def json_schema(reg: dict, exclude=()) -> dict:
     """把组件注册表转成 AstrBot 工具参数用的 JSON Schema（精简版）。
 
     有固定结构的组件逐字段写进 `properties`；值原样交给游戏的那类只在对象说明里
@@ -608,6 +614,8 @@ def json_schema(reg: dict) -> dict:
     props = {}
     passthrough = []
     for name, defn in reg.items():
+        if name in exclude:
+            continue                    # 另有专门参数的组件不进这张表（如附魔）
         if _passthrough(defn):
             passthrough.append("%s(%s)" % (name, defn.desc.rstrip("。.")))
         else:

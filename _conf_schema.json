@@ -116,7 +116,7 @@
         "description": "服务器上下线通知",
         "type": "bool",
         "default": true,
-        "hint": "MC 服务器连上或断开时在群里说一声，群友能分清「服里没人说话」和「插件断了」。断开后 30 秒内连回来不播报。",
+        "hint": "MC 服务器连上或断开时在群里说一声，群友能分清「服里没人说话」和「插件断了」。断开后 30 秒内连回来不播报；插件重载或 AstrBot 重启后的重连也不播。",
         "show_key": true
       },
       "enable_cross_server": {
@@ -131,14 +131,14 @@
   "actions": {
     "description": "AI 游戏工具",
     "type": "object",
-    "hint": "给物品、交易、送礼、药水效果、传送由插件定价并发确认卡，AI 只填参数。价目表在管理面板的「文案」页。",
+    "hint": "给物品、交易、药水效果、传送由插件定价并发确认卡，AI 只填参数；送礼由 AI 判断并定好感变化，没有确认卡。价目表在管理面板的「消息模板」页。",
     "collapsed": true,
     "items": {
       "enable_actions": {
         "description": "启用定价工具",
         "type": "bool",
         "default": true,
-        "hint": "关掉后 AI 只能用 mc_command 手写指令，物品、送礼、效果不再有确认卡，也不按价目表收费。⚠️ 改动后要重启或热重载才生效。",
+        "hint": "关掉后 AI 只能用 mc_command 手写指令：物品、效果、传送不再有确认卡、不按价目表收费，送礼也不再收东西和播报。⚠️ 改动后要重启或热重载才生效。",
         "show_key": true
       },
       "action_confirm_ttl": {
@@ -254,14 +254,14 @@
   "panel": {
     "description": "管理面板",
     "type": "object",
-    "hint": "面板上「快捷指令」分区的按钮，点击直接执行。",
+    "hint": "面板上「快捷指令」分区的按钮，点击直接执行；按钮可以直接在那个分区里添加、删除，保存后立即生效。",
     "collapsed": true,
     "items": {
       "quick_commands": {
         "description": "快捷指令（面板按钮）",
         "type": "list",
         "default": [],
-        "hint": "每项写 名称|指令|服务器，如 给钻石|give @s minecraft:diamond 1|survival。服务器段可省略，省略时只有恰好一台服在线才会发送。指令里不能有竖线。点击直接执行，不经 AI，也不消耗好感。",
+        "hint": "每项写 名称|指令|服务器，如 给钻石|give @s minecraft:diamond 1|survival。也可以在管理面板的「快捷指令」页里添加、删除（名字、内容、发往的服务器分开填），保存后立即生效，不用重载；面板里最多 50 条。服务器段可省略，省略时只有恰好一台服在线才会发送。指令里不能有竖线。点击直接执行，不经 AI，也不消耗好感。",
         "show_key": true
       }
     }
@@ -283,7 +283,7 @@
         "description": "好感度上限",
         "type": "int",
         "default": 200,
-        "hint": "「文案」页里好感规则的数字会跟着上下限自动变。",
+        "hint": "只决定好感的实际上限。默认的好感规则不向 AI 报上下限与初始值，只说每次增减不超过 2。",
         "show_key": true
       },
       "karma_initial": {

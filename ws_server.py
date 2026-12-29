@@ -9,6 +9,10 @@
 * **握手超时**：连上却不发 hello 的连接 15 秒后关闭，不再占着 handler。
 * **应用层心跳看门狗**：MC 端每 15 秒发 heartbeat；90 秒收不到任何帧
   就主动关闭半开连接，释放资源。
+* **固定节拍的 WS Ping**（2026-12-28）：每 10 秒给 MC 端发一个 Ping，与收没收到
+  消息无关。aiohttp 自己的 heartbeat 是「30 秒没收到消息」才发，MC 端每 15 秒
+  一帧心跳，正常时它从不发 —— AstrBot → MC 这个方向于是可能几分钟没有一个包，
+  被线路上的网关当成空闲连接掐掉（面板服上「连上约 60 秒就断」）。
 * **并行关闭**：卸载时对所有活连接 `gather` 关闭，不再逐条等满超时。
 * 握手成功后回一帧 `hello_ack`（旧端忽略未知帧，不破坏兼容）。
 """
@@ -32,6 +36,8 @@ WS_SHUTDOWN_TIMEOUT = 3.0
 WS_CLOSE_TIMEOUT = 2.0
 HANDSHAKE_TIMEOUT = 15.0
 HEARTBEAT_TIMEOUT = 90.0
+# 每隔这么久给 MC 端发一个 WS Ping（固定节拍，与收没收到消息无关；MC 端收到 Ping 会自动回 Pong）
+PING_INTERVAL = 10.0
 MAX_MSG_SIZE = 4 * 1024 * 1024
 
 CLOSE_AUTH_FAILED = 4001
@@ -44,6 +50,19 @@ CLOSE_HEARTBEAT_TIMEOUT = 4009
 
 def _dumps(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _log_loop_end(server_id: str, ws, msg) -> None:
+    """帧循环为什么停了，打一行原因。
+
+    aiohttp 的看门狗（发出 Ping 后 15 秒没等到 Pong）是包成 ERROR 消息送上来的。以前这里直接 break，
+    日志里只剩一句「连接断开」，看不出是那边没了回音、对端正常关闭，还是网络断了。"""
+    if msg.type == aiohttp.WSMsgType.ERROR:
+        logger.warning(f"NetherLink: [{server_id}] 连接出错: {msg.data!r}")
+    elif msg.type == aiohttp.WSMsgType.CLOSE:
+        logger.info(f"NetherLink: [{server_id}] MC 端发来关闭帧（关闭码 {ws.close_code}）")
+    else:
+        logger.info(f"NetherLink: [{server_id}] 连接已关闭（关闭码 {ws.close_code}）")
 
 
 class WsServer:
@@ -203,46 +222,68 @@ class WsServer:
             return ws
         server_id = str(data.get("server_name") or "mc")
 
-        # ---- 帧循环（带应用层心跳看门狗）----
-        while True:
-            try:
-                msg = await asyncio.wait_for(
-                    ws.receive(), timeout=HEARTBEAT_TIMEOUT
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    f"NetherLink: [{server_id}] {HEARTBEAT_TIMEOUT:.0f}s 无心跳，"
-                    f"关闭半开连接"
-                )
+        # ---- 帧循环（带应用层心跳看门狗 + 固定节拍的 WS Ping）----
+        # Ping 到点就发，不看有没有收到消息。aiohttp 自己的 heartbeat 是「多久没收到消息」才发，而 MC 端每 15 秒
+        # 就有一帧心跳过来，正常时它从不发 Ping —— 「AstrBot → MC」这个方向于是可能几分钟没有一个包。2026-12-28
+        # 面板服的出口设备就在 60 秒收不到服务端数据时掐过连接（MC 端报 1006，这边要再等 15 秒 Pong 超时才发现）。
+        # MC 端收到 Ping 会回 Pong，两个方向就都有流量了。receive() 挂在独立任务上，到点发 Ping 时不打断它。
+        loop = asyncio.get_running_loop()
+        last_rx = loop.time()
+        next_ping = last_rx + PING_INTERVAL
+        rx = asyncio.ensure_future(ws.receive())
+        try:
+            while True:
+                left = min(next_ping, last_rx + HEARTBEAT_TIMEOUT) - loop.time()
+                done, _pending = await asyncio.wait({rx}, timeout=max(left, 0.0))
+                if not done:
+                    if loop.time() - last_rx >= HEARTBEAT_TIMEOUT:
+                        logger.warning(
+                            f"NetherLink: [{server_id}] {HEARTBEAT_TIMEOUT:.0f}s 无心跳，"
+                            f"关闭半开连接"
+                        )
+                        try:
+                            await ws.close(
+                                code=CLOSE_HEARTBEAT_TIMEOUT,
+                                message=b"heartbeat timeout",
+                            )
+                        except Exception:
+                            pass
+                        break
+                    next_ping = loop.time() + PING_INTERVAL
+                    try:
+                        await ws.ping()
+                    except Exception as e:
+                        logger.warning(f"NetherLink: [{server_id}] 发心跳 Ping 失败: {e}")
+                        break
+                    continue
                 try:
-                    await ws.close(
-                        code=CLOSE_HEARTBEAT_TIMEOUT,
-                        message=b"heartbeat timeout",
-                    )
-                except Exception:
-                    pass
-                break
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"NetherLink: [{server_id}] 连接异常: {e}")
-                break
+                    msg = rx.result()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"NetherLink: [{server_id}] 连接异常: {e}")
+                    break
+                last_rx = loop.time()
+                rx = asyncio.ensure_future(ws.receive())
 
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                try:
-                    frame = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(frame, dict):
-                    continue
-                await self._route(ws, server_id, port, frame)
-            elif msg.type in (
-                aiohttp.WSMsgType.CLOSE,
-                aiohttp.WSMsgType.CLOSING,
-                aiohttp.WSMsgType.CLOSED,
-                aiohttp.WSMsgType.ERROR,
-            ):
-                break
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        frame = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    await self._route(ws, server_id, port, frame)
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    _log_loop_end(server_id, ws, msg)
+                    break
+        finally:
+            rx.cancel()
 
         await self._cleanup(server_id, port, ws)
         return ws
@@ -300,8 +341,12 @@ class WsServer:
             except Exception:
                 pass
 
+        declared = data.get("features")
         self.plugin._mc_conns[server_id] = McConn(
-            ws=ws, port=port, reported_name=reported
+            ws=ws, port=port, reported_name=reported,
+            # MC 插件在 hello 里声明的可选能力；旧版插件不带这个字段
+            features=tuple(str(f) for f in declared if str(f).strip())
+            if isinstance(declared, (list, tuple)) else (),
         )
         self.plugin._port_owner[port] = server_id
         logger.info(
@@ -343,6 +388,13 @@ class WsServer:
             fut = self.plugin._pending_snapshots.pop(data.get("id"), None)
             if fut is not None and not fut.done():
                 fut.set_result(data)
+        elif mtype == "inventory_result":
+            fut = self.plugin._pending_inventories.pop(data.get("id"), None)
+            if fut is not None and not fut.done():
+                fut.set_result(data)
+        elif mtype == "karma_query":
+            # MC 端（本地菜单）问好感：连上后问全、有人进服再问一个
+            self._spawn(self.plugin.karma_sync.on_query(data, server_id))
         elif mtype == "bot_chat":
             player = data.get("player")
             if self.plugin._is_ignored_player(player):

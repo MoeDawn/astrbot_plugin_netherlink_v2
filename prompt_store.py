@@ -29,7 +29,7 @@ SAMPLE_VALUES = {
     "server": "生存服", "bot": "ai", "player": "Steve", "text": "大家好",
     "message": "Steve 被苦力怕炸死了", "group": "水群", "sender": "Alex",
     "code": "482913", "qq": "123456", "qq_name": "小明", "ttl": "5 分钟",
-    "cost": 12, "items": "⌜钻石⌝ ×3",
+    "cost": 12, "items": "⌜钻石⌝ ×3", "delta": "+3", "say": "勉为其难收下这份心意吧",
     "summary": "获得 ⌜钻石剑⌝ ×1,花费 3 好感", "target": "最近的村庄(1234 -567)",
     "effect": "夜视", "duration": "10 分钟",
     "price_table": "价目表(表内以表为准): diamond=3, golden_apple=3, …, *=3",

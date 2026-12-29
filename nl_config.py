@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from astrbot.api import logger
@@ -200,6 +201,15 @@ def _load_key_groups() -> dict:
 KEY_GROUP = _load_key_groups()
 
 
+def load_schema() -> dict:
+    """整份 `_conf_schema.json`（面板的「配置」页签按它画表单）。读不到返回空字典，不抛。"""
+    try:
+        return json.loads(_SCHEMA_PATH.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        logger.warning(f"NetherLink: 读不到 _conf_schema.json，面板的配置页不可用: {e}")
+        return {}
+
+
 def _flatten(config) -> dict:
     """把分组配置摊平成 {键: 值}，给「一次读一堆」的地方用。
 
@@ -249,3 +259,194 @@ def config_set(config, key: str, value) -> None:
         holder = {}
         config[group] = holder
     holder[key] = value
+
+
+def config_unset(config, key: str) -> None:
+    """按键删掉一个值（面板保存配置失败时退回用）：本来就没有的键不留下 null。"""
+    if key in config:
+        del config[key]
+        return
+    holder = _holder(config, key)
+    if holder is not None and key in holder:
+        del holder[key]
+
+
+# ---------------------------------------------------------------------------
+# 面板的「配置」页签：按 schema 出表单、校验提交上来的值（都是纯函数，不读写文件）
+# ---------------------------------------------------------------------------
+
+# 不在「配置」页签里编辑的项：好感记录是一段原始 JSON，在「好感度」页按记录增删改。
+CONFIG_READONLY_KEYS = ("karma_records",)
+
+_CFG_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _schema_entries(schema: dict) -> list:
+    """[(分组键, 分组定义, [(配置项键, 项定义), …]), …]：去掉只读项，空组不出现。"""
+    out = []
+    for group, section in (schema or {}).items():
+        items = [
+            (key, item) for key, item in ((section or {}).get("items") or {}).items()
+            if isinstance(item, dict) and key not in CONFIG_READONLY_KEYS
+        ]
+        if items:
+            out.append((group, section, items))
+    return out
+
+
+def _cfg_list(raw):
+    """list 项在表单里显示的值：旧部署里存的可能是逗号分隔的一串，摊成列表；各项去首尾空白。
+
+    类型认不出时返回 None（调用方回退默认值）。
+    ⚠️ 已是列表时每一项**不再按逗号切**：快捷指令的条目里逗号有含义（同 _quick_command_entries）。
+    """
+    if isinstance(raw, str):
+        return [s.strip() for s in raw.translate(_SEPARATORS).split(",") if s.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return None
+
+
+def _cfg_int(raw):
+    """整数项在表单里显示的值。接受整数与纯数字的字符串，其余（含 bool、小数）返回 None。"""
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return None
+    text = str(raw).strip()
+    return int(text) if _CFG_INT_RE.match(text) else None
+
+
+def _cfg_bool(raw):
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.strip().lower() in ("true", "false"):
+        return raw.strip().lower() == "true"
+    return None
+
+
+def _cfg_display(kind: str, raw, default):
+    """某一项现在生效的值（给表单控件）。值认不出来时回退默认值，不让控件里出现空白。"""
+    if kind == "bool":
+        value = _cfg_bool(raw)
+    elif kind == "int":
+        value = _cfg_int(raw)
+    elif kind == "list":
+        value = _cfg_list(raw)
+    elif isinstance(raw, str):
+        value = raw
+    else:
+        value = None
+    return default if value is None else value
+
+
+def config_view(schema: dict, get) -> dict:
+    """schema + 当前配置 → 「配置」页签要的 {groups, items}。
+
+    `get(key, default)` 由调用方给（分组配置按 config_get 读）。`edited` 是「现在的值
+    与默认值不同」——面板据此显示「已改过」与「恢复默认」。
+    """
+    groups, items = [], []
+    for group, section, entries in _schema_entries(schema):
+        groups.append({
+            "name": group,
+            "title": str(section.get("description") or group),
+            "hint": str(section.get("hint") or ""),
+        })
+        for key, item in entries:
+            default = item.get("default")
+            value = _cfg_display(str(item.get("type") or "string"), get(key, default), default)
+            items.append({
+                "key": key,
+                "group": group,
+                "description": str(item.get("description") or key),
+                "hint": str(item.get("hint") or ""),
+                "type": str(item.get("type") or "string"),
+                "default": default,
+                "value": value,
+                "edited": value != default,
+                "condition": dict(item.get("condition") or {}),
+                "secret": bool(item.get("secret")),
+            })
+    return {"groups": groups, "items": items}
+
+
+def _cfg_check(kind: str, name: str, value):
+    """按 schema 的类型校验一个值 → (规范化后的值, None) 或 (None, 一句给管理员看的原因)。"""
+    if kind == "bool":
+        if isinstance(value, bool):
+            return value, None
+        return None, name + "只能开启或关闭"
+    if kind == "int":
+        # bool 是 int 的子类：JSON 的 true 不能当成 1
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value, None
+        return None, name + "要填整数"
+    if kind == "list":
+        if not isinstance(value, list):
+            return None, name + "要填一个列表（每行一项）"
+        cleaned = []
+        for number, entry in enumerate(value, 1):
+            if not isinstance(entry, str) or not entry.strip():
+                return None, "%s的第 %d 项是空的" % (name, number)
+            cleaned.append(entry.strip())
+        return cleaned, None
+    if isinstance(value, str):
+        return value, None
+    return None, name + "要填文字"
+
+
+def _cfg_bad_ports(entries) -> list:
+    """ws_ports 里解析不出来的项。规则与 _parse_ws_ports 一致，但不记日志、不跳过。
+
+    ⚠️ 一项里不该再夹分隔符：解析时它会被切成两台，与表单上看到的一行对不上。
+    """
+    bad, seen = [], set()
+    for entry in entries:
+        parts = _as_str_list([entry])
+        port = None
+        if len(parts) == 1:
+            port_s = parts[0].replace("：", ":").rpartition(":")[2]
+            try:
+                port = int(port_s)
+            except ValueError:
+                port = None
+        if port is None or not (0 < port < 65536) or port in seen:
+            bad.append(entry)
+        else:
+            seen.add(port)
+    return bad
+
+
+def config_changes(schema: dict, values, get):
+    """校验面板提交的 {配置项键: 值} → ([(键, 规范化后的值)], None) 或 ([], 一句原因)。
+
+    🔴 任何一项不合法都**整体拒绝**：改一半的配置比不改更难排查。
+    """
+    known = {key: item for _g, _s, entries in _schema_entries(schema)
+             for key, item in entries}
+    if not known:
+        return [], "读不到配置项的定义（_conf_schema.json）"
+    if not isinstance(values, dict):
+        return [], "请求体必须是 {values: {配置项: 值}}"
+    changes = []
+    for key, value in values.items():
+        item = known.get(key)
+        if item is None:
+            return [], "没有这一项配置，或者它不在这里改：%s" % key
+        name = "「%s」" % (item.get("description") or key)
+        clean, reason = _cfg_check(str(item.get("type") or "string"), name, value)
+        if reason:
+            return [], reason
+        changes.append((key, clean))
+    # 跨项规则：下限必须小于上限（这次没提交的那一边按现在的值算）
+    after = dict(changes)
+    if "karma_min" in after or "karma_max" in after:
+        lo = after.get("karma_min", _cfg_int(get("karma_min", -50)))
+        hi = after.get("karma_max", _cfg_int(get("karma_max", 200)))
+        if lo is not None and hi is not None and lo >= hi:
+            return [], "好感度下限（%s）必须小于上限（%s）" % (lo, hi)
+    if "ws_ports" in after:
+        bad = _cfg_bad_ports(after["ws_ports"])
+        if bad:
+            return [], ("「端口绑定」里这几项写不对：%s。每项写 显示名:端口，如 生存服:8765；"
+                        "只写端口号时显示为 MC" % "、".join(bad))
+    return changes, None

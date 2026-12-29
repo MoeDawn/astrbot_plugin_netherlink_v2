@@ -5,17 +5,22 @@
 跨域访问（transport / karma / commands / prompts / 配置），待确认队列与 token 计数器由
 插件持有（`terminate()` 要直接清掉它们）。
 
-定价工具（mc_trade / mc_gift / mc_effect / mc_teleport）：
-    校验参数 → 取快照 / 量坐标 / 定位 → 定价 → 查余额 → 发卡（**什么都不执行**）
+定价工具（mc_trade / mc_effect / mc_teleport）：
+    校验参数 → 认物品 / 量坐标 / 定位 → 定价 → 查余额 → 发卡（**什么都不执行**）
     → 玩家点确认 → MC 执行 steps → 回报 action_result → 扣好感、播报、审计、写回会话
+
+送礼（mc_gift）没有确认卡：校验 → 认物品 → `action_run` 让 MC 立即执行 → 回报 →
+    动好感（多少由 AI 定）、播报两行（结果 + AI 的留言）、审计。
 
 免费工具（mc_inspect / mc_command / mc_karma）直接执行，当场返回。
 
 AI 不出任何价格：它只填物品、数量、等级、组件，钱由 `pricing.py` 按价目表算。
+它也不填槽位：收什么、改哪一件由 `item_ops.py` 按整包清单自己找。
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,10 +30,12 @@ from astrbot.api import logger
 # 兄弟模块双路导入（与 main.py 同一个写法）：AstrBot 把插件当包时 `from . import x`
 # 成立；某些加载路径把它当顶层模块，那时只有 `import x` 能用。
 try:
+    from . import item_ops
     from . import mc_tools
     from . import nl_snapshot as snapshot_mod
     from . import pricing
 except ImportError:  # 插件以顶层模块方式加载时
+    import item_ops
     import mc_tools
     import nl_snapshot as snapshot_mod
     import pricing
@@ -47,10 +54,14 @@ except ImportError:  # 插件以顶层模块方式加载时
 # 确认卡 token 的起点。单调递增、绝不复用：复用会让上一张过期卡的旧 token 撞上新卡。
 TOKEN_BASE = 10000
 
+# 送礼收下时等 MC 回报的秒数。旧版 MC 插件不认识 `action_run`（不回话），到点按失败处理
+RUN_TIMEOUT = 8.0
+RUN_GRACE = 2.0                     # MC 端自己到点前必须回话，这边再多等这么久
+
 
 @dataclass
 class PendingAction:
-    """一条「等玩家点确认」的请求。
+    """一条「等结算」的请求：等玩家点确认的卡，或者已交给 MC 立即执行的送礼。
 
     MC 端渲染卡片时把 `token` 捕获进点击回调，点击后回报 `action_result{token}`；
     这里按 token 找回整条请求（含要执行的 steps）。
@@ -64,11 +75,14 @@ class PendingAction:
     cost: int
     steps: list
     deadline: float
-    # 这次动作对好感的**带符号**变化：定价工具是 -cost，收礼是 +1。
+    # 这次动作对好感的**带符号**变化：定价工具是 -cost，送礼是 AI 定的 delta。
     karma_delta: int = 0
     # 发起这次动作的会话。玩家点确认后要把结果写回这个会话，否则 AI 的历史里
     # 永远停在「已发卡，等你点」。
     origin_umo: str = ""
+    # 不等玩家点的那种（送礼收下）：MC 回报后把 `(ok, detail)` 放进这个 future，
+    # 工具调用那边正等着它
+    done: object = None
 
 
 def new_token(counter: int) -> int:
@@ -103,15 +117,6 @@ def take_pending(pending: dict, player: str, token, now: float):
     return item, ""
 
 
-def _attach_snapshot(card: dict, snapshot: dict) -> None:
-    """把快照挂到卡片的槽位条目上（MC 端用它渲染悬停）。"""
-    for line in card.get("lines") or []:
-        for it in line.get("items") or []:
-            slot = it.get("slot")
-            if slot and slot in snapshot:
-                it["snapshot"] = snapshot[slot]
-
-
 def _signed(n: int) -> str:
     return ("+" + str(n)) if n > 0 else str(n)
 
@@ -127,7 +132,7 @@ class ActionFlow:
     # 价目表
     # ------------------------------------------------------------------
     def price_table(self) -> pricing.PriceTable:
-        """文案页的价目表。手改坏了就用默认表，并记一条 error（不静默）。"""
+        """消息模板页的价目表。手改坏了就用默认表，并记一条 error（不静默）。"""
         text = self.plugin.prompts.get("item_price_table")
         cached_text, cached = self._price_cache
         if cached is not None and cached_text == text:
@@ -194,7 +199,7 @@ class ActionFlow:
         tools.clear()
 
     def refresh_tool_texts(self) -> None:
-        """把文案页的说明装到已注册的工具上（保存文案后调用，下一轮对话即生效）。"""
+        """把消息模板页的说明装到已注册的工具上（保存文案后调用，下一轮对话即生效）。"""
         tools = self.plugin._action_tools
         if not tools:
             return
@@ -268,47 +273,32 @@ class ActionFlow:
     # 免费工具
     # ------------------------------------------------------------------
     async def _run_inspect(self, event, raw: dict) -> str:
-        player = str(raw.get("player") or "").strip()
-        if not player:
-            return "参数有误：必须给 player。"
-        slot = str(raw.get("slot") or "").strip()
-        match = str(raw.get("match") or "").strip()
-        if not slot and not match:
-            return "参数有误：slot 与 match 至少给一个 —— 不限定范围会列出整个背包。"
-        server_id, err = self._target_server(event, raw.get("server"))
+        values = mc_tools.validate_inspect(raw)
+        server_id, err = self._target_server(event, values["server"])
         if err:
             return err
-        limit = raw.get("limit")
-        limit = limit if isinstance(limit, int) and not isinstance(limit, bool) \
-            else mc_tools.INSPECT_DEFAULT_LIMIT
-        limit = max(1, min(limit, mc_tools.INSPECT_MAX_LIMIT))
         return await self.plugin.commands.inspect_items(
-            player, slot, match, limit, server_id)
+            values["player"], values["slot"], values["match"], values["limit"], server_id)
 
     async def _run_command(self, event, raw: dict) -> str:
-        cmd = str(raw.get("cmd") or "").strip()
-        if not cmd:
-            return "参数有误：指令不能为空。"
-        cost = raw.get("cost")
-        cost = cost if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0
+        values = mc_tools.validate_command(raw)
         ctx = self.plugin._game_identity_from(event)
         if ctx is not None:
             out = await self.plugin.commands.exec_command_for(
-                initiator=ctx["player"], cmd=cmd, source="game", cost=cost,
-                server_id=ctx["server_id"])
+                initiator=ctx["player"], cmd=values["cmd"], source="game",
+                cost=values["cost"], server_id=ctx["server_id"])
         else:
             qq = str(event.get_sender_id() or "")
-            target, err = self._target_server(event, raw.get("server"))
+            target, err = self._target_server(event, values["server"])
             if err:
                 return err
             out = await self.plugin.commands.exec_command_for(
-                initiator=str(event.get_sender_name() or qq), cmd=cmd,
-                source="qq", qq=qq, cost=cost, server_id=target)
+                initiator=str(event.get_sender_name() or qq), cmd=values["cmd"],
+                source="qq", qq=qq, cost=values["cost"], server_id=target)
         return out[:MC_REPLY_MAX_LEN] if out else out
 
     async def _run_karma(self, event, raw: dict) -> str:
-        delta = raw.get("delta")
-        delta = delta if isinstance(delta, (int, float)) and not isinstance(delta, bool) else 0
+        delta = mc_tools.validate_karma(raw)["delta"]
         ctx = self.plugin._game_identity_from(event)
         if ctx is not None:
             key = self.plugin.karma.identity_key("game", ctx["player"], "")
@@ -318,59 +308,141 @@ class ActionFlow:
             key = self.plugin.karma.identity_key(
                 "qq", str(event.get_sender_name() or qq), qq)
             origin = "QQ 对话"
-        if not int(delta):
+        if not delta:
             return (
                 f"[{key}] 当前好感值：{self.plugin.karma.get(key)}"
                 f"（范围 {self.plugin.karma_min}~{self.plugin.karma_max}）。"
             )
-        old, new = await self.plugin.karma.add(key, int(delta), origin=origin)
+        old, new = await self.plugin.karma.add(key, delta, origin=origin)
         return f"[{key}] 好感值 {old} → {new}（本次 {int(delta):+d}）。"
 
     # ------------------------------------------------------------------
     # 定价工具
     # ------------------------------------------------------------------
+    def _server_supports(self, server_id: str, feature: str) -> bool:
+        """这台 MC 插件在握手时声明过这项能力吗。旧版插件的 hello 不带 features，一律当作不支持。"""
+        conn = self.plugin._mc_conns.get(server_id)
+        return feature in (getattr(conn, "features", None) or ())
+
     async def _run_trade(self, event, raw: dict) -> str:
         values = mc_tools.validate_trade(raw)
         server_id, err = self._target_server(event, values["server"])
         if err:
             return err
-        steps = mc_tools.trade_steps(values)
-        # 发卡前要一份真实快照：槽位是空的 / 物品造不出来，现在就让 AI 知道，玩家还没看到卡；
-        # 收下的东西也只有快照里才有真实 ID（AI 只给了槽位），计价要用。
-        snapshot = await self._snapshot(steps, values["player"], server_id)
-        if isinstance(snapshot, str):
-            return snapshot
-        for it in values["take"]:
-            it["id"] = (snapshot.get(it["slot"]) or {}).get("id", "")
+        if not server_id:
+            return self._unreachable_message()
+        # 加减附魔要 MC 端在真物品上合并：旧版插件会忽略这两个字段（钱扣了、附魔没动），
+        # 所以在发任何帧之前就按握手能力位拦下
+        if any(it.get("enchant_add") or it.get("enchant_remove") for it in values["modify"]) \
+                and not self._server_supports(server_id, mc_tools.ENCHANT_FEATURE):
+            return (f"服务器 {self.plugin.transport.server_display(server_id)} 的 MC 插件不支持加减附魔"
+                    f"（要 {mc_tools.ENCHANT_FEATURE_SINCE} 及以上）；"
+                    "只改名、写说明、给新东西不受影响。")
+        # 认物品、挑槽位：收的、改的按整包清单找，给的要服务器造得出来。
+        # 都在发卡之前 —— 那一格没有 / 东西造不出来，现在就让 AI 知道，玩家还没看到卡。
+        # 要收的和要造的同时问 MC（不改东西时互不依赖），少等一次往返。
+        try:
+            ops = item_ops.ItemOps(self.plugin, server_id, values["player"])
+            values["take"], values["modify"] = await ops.prepare(
+                values["take"], values["modify"], values["give"])
+            mc_tools.no_slot_overlap(values["take"], values["modify"])
+        except snapshot_mod.SnapshotError as e:
+            return str(e)
         cost = pricing.trade_cost(self.price_table(), values["give"],
                                   values["modify"], values["take"])
         poor = self._insufficient(values["player"], cost, "mc_trade")
         if poor:
             return poor
+        steps = mc_tools.trade_steps(values["take"], values["modify"], values["give"])
         card = mc_tools.trade_card(values, cost)
-        _attach_snapshot(card, snapshot)
         return await self._offer("mc_trade", values, steps, card, cost,
                                  event, server_id)
 
     async def _run_gift(self, event, raw: dict) -> str:
+        """送礼：没有确认卡，AI 说收就收、说拒就拒，好感变化也是它定的。
+
+        收下 = 把东西从玩家身上拿走（`action_run`，MC 端复核后执行）再动好感；
+        婉拒 = 不碰游戏，直接动好感。两种都在公屏和群里播报两行：结果 + AI 的留言。
+        MC 没回话或回报失败时**什么都不动**（东西、好感、播报都没有）。
+        """
         values = mc_tools.validate_gift(raw)
+        player = values["player"]
         server_id, err = self._target_server(event, values["server"])
         if err:
             return err
-        if values["decision"] == "reject":
-            # 不动游戏、不动好感：直接在公屏和群里婉拒。
-            await self._announce("mc_gift", values, server_id, 0, reject=True)
-            self._write_audit(values["player"], "mc_gift", server_id, True, "", 0, 0)
-            return (f"已在公屏婉拒 {values['player']} 的东西（东西还在他身上，好感没变）。"
-                    f"\n回一句话就好，不要再调工具。")
-        steps = mc_tools.gift_steps(values)
-        snapshot = await self._snapshot(steps, values["player"], server_id)
-        if isinstance(snapshot, str):
-            return snapshot
-        card = mc_tools.gift_card(values)
-        _attach_snapshot(card, snapshot)
-        return await self._offer("mc_gift", values, steps, card, 0, event, server_id,
-                                 karma_delta=pricing.GIFT_KARMA)
+        accept = values["decision"] == "accept"
+        if not server_id:
+            return self._unreachable_message()
+        try:
+            ops = item_ops.ItemOps(self.plugin, server_id, player)
+            if accept:
+                # 没说是什么：就是他拿在主手的那一组
+                values["items"] = await ops.take(values["items"] or [dict(item_ops.HAND_WANT)])
+            elif not values["items"]:
+                # 婉拒也要播报「送了什么」：看一眼他手上拿的（只读）
+                values["items"] = await ops.hand()
+                if not values["items"]:
+                    return (f"{player} 手上没有拿东西，你也没填 items。"
+                            f"请填 items（至少写 display_name），或者请他拿在手上再说一次。")
+            else:
+                values["items"] = [dict(slot="", id=e["id"], count=e["count"] or 1,
+                                        name=e["name"], components="")
+                                   for e in values["items"]]
+        except snapshot_mod.SnapshotError as e:
+            return str(e)
+        if accept:
+            state, ok, detail = await self._run_now(values, server_id, event)
+            if state != "done":
+                return detail
+            if not ok:
+                return (f"没收成：{detail or 'MC 端没有说明原因'}。"
+                        f"东西没动，好感没变，也没有播报。\n"
+                        f"用 mc_inspect 看一眼他现在拿的是什么再试，"
+                        f"或者改成婉拒（decision 填 reject）。")
+        else:
+            await self._settle(self._new_item(values, [], server_id, event), True, "")
+        segs = mc_tools.segments_text(mc_tools.gift_segments(values["items"]))
+        return (f"已{'收下' if accept else '婉拒'} {player} 的 {segs}，"
+                f"好感 {_signed(values['delta'])}。公屏和群里已播出你的留言。"
+                f"回一句话就好，不要再调工具。")
+
+    def _new_item(self, values: dict, steps: list, server_id: str, event) -> PendingAction:
+        """造一条送礼的待结算项（token 单调递增，与确认卡共用一个序列）。"""
+        now = time.monotonic()
+        token = new_token(self.plugin._action_token_seq)
+        self.plugin._action_token_seq = token
+        self.plugin._pending_actions = prune_pending(self.plugin._pending_actions, now)
+        return PendingAction(
+            token=token, tool="mc_gift", label=mc_tools.spec_of("mc_gift").label,
+            values=dict(values), player=values["player"], server_id=server_id,
+            cost=0, steps=steps, deadline=now + RUN_TIMEOUT + 5,
+            karma_delta=values["delta"],
+            origin_umo=str(getattr(event, "unified_msg_origin", "") or ""))
+
+    async def _run_now(self, values: dict, server_id: str, event) -> tuple:
+        """不等玩家点：steps 交给 MC 立即执行，等它回报。`(状态, ok, 原因)`。
+
+        状态 `done` = MC 回报了（结算已在 `handle_action_result` 里做完）；
+        `unreachable` / `timeout` = 谁都没动，`原因` 是给 AI 的话。
+        """
+        item = self._new_item(values, mc_tools.take_steps(values["items"]), server_id, event)
+        item.done = asyncio.get_running_loop().create_future()
+        self.plugin._pending_actions[item.token] = item
+        sent = await self.plugin.transport.send_to_mc(
+            {"type": "action_run", "token": item.token, "player": item.player,
+             "steps": item.steps, "ttl_seconds": RUN_TIMEOUT},
+            server_id)
+        if not sent:
+            self.plugin._pending_actions.pop(item.token, None)
+            return "unreachable", False, self._unreachable_message()
+        try:
+            ok, detail = await asyncio.wait_for(item.done, timeout=RUN_TIMEOUT + RUN_GRACE)
+        except asyncio.TimeoutError:
+            self.plugin._pending_actions.pop(item.token, None)
+            return "timeout", False, (
+                f"MC 端 {RUN_TIMEOUT:g} 秒没有回话（可能是旧版 MC 插件，不认识即时执行）。"
+                f"东西没动，好感没变，也没有播报。")
+        return "done", ok, detail
 
     async def _run_effect(self, event, raw: dict) -> str:
         values = mc_tools.validate_effect(raw)
@@ -391,6 +463,19 @@ class ActionFlow:
         server_id, err = self._target_server(event, values["server"])
         if err:
             return err
+        # 最低也要 1 好感（跨维度 11）。连这个都付得起才去量距离、找结构 ——
+        # 那是 1~2 次往返，最长要等 5 + 8 秒；付不起的现在就说，不让 AI 干等
+        same = floor = pricing.teleport_price(0.0)
+        if values.get("dimension"):
+            floor = pricing.cross_dimension_price(floor)
+        if values.get("dimension"):
+            hint = ("同维度传送最低只要 %d 好感，跨维度最低 %d；可以改成同维度的地点、委婉拒绝，"
+                    "或等他好感涨上来再说。" % (same, floor))
+        else:
+            hint = "这已是最低价，没有更便宜的方案：可以委婉拒绝，或等他好感涨上来再说。"
+        poor = self._insufficient(values["player"], floor, "mc_teleport", at_least=True, hint=hint)
+        if poor:
+            return poor
         pos = await self._position(values["player"], server_id)
         located = None
         if "locate" in values:
@@ -407,24 +492,6 @@ class ActionFlow:
                                  [{"op": "command", "cmd": plan["cmd"]}],
                                  plan["card"], plan["cost"], event, server_id)
 
-    async def _snapshot(self, steps: list, player: str, server_id: str):
-        """向 MC 要一份快照；没有槽位也没有试造项时直接跳过。
-
-        返回 `{槽位: {id, count, components}}`；拿不到时返回**给 AI 的错误消息**（str）。
-        ⚠️ 只捕获 SnapshotError：插件关停时的 `CancelledError` 必须继续向上传播。
-        """
-        req = snapshot_mod.build_request(steps, player)
-        if not req["slots"] and not req["builds"]:
-            return {}
-        try:
-            return await snapshot_mod.request_snapshot(self.plugin, server_id, steps, player)
-        except snapshot_mod.SnapshotError as e:
-            if not server_id:
-                online = list(self.plugin._online_servers())
-                if len(online) != 1:
-                    return self._unreachable_message(online)
-            return str(e)
-
     async def _position(self, player: str, server_id: str):
         """玩家的坐标（量距离、换算相对坐标用）。拿不到返回 None。"""
         if not self.plugin.transport.connected(server_id):
@@ -437,18 +504,24 @@ class ActionFlow:
             logger.warning(f"NetherLink: 没拿到 {player} 的坐标，传送按距离 0 计价")
         return pos
 
-    def _insufficient(self, player: str, cost: int, tool: str):
-        """发卡前查余额：买不起就不发卡。返回给 AI 的话，买得起返回 None。"""
+    def _insufficient(self, player: str, cost: int, tool: str, at_least: bool = False,
+                      hint: str = None):
+        """发卡前查余额：买不起就不发卡。返回给 AI 的话，买得起返回 None。
+
+        `at_least`：这时只知道下限（传送量距离之前），话里要说「至少需要」。
+        `hint`：给 AI 的下一步建议；不传按工具给一句通用的。
+        """
         if not cost:
             return None
         have = self.plugin.karma.get(self.plugin.karma.identity_key("game", player, ""))
         if cost <= have:
             return None
-        if tool == "mc_trade":
-            hint = "可以委婉拒绝；也可以让他交材料来换（mc_trade 里填 take，材料按价目表折抵）。"
-        else:
-            hint = "可以委婉拒绝，或换个便宜些的方案（低等级、更短的时间、更近的地方）。"
-        return (f"好感不足：{player} 现有 {have} 好感，这一单需要 {cost}。"
+        if not hint:
+            if tool == "mc_trade":
+                hint = "可以委婉拒绝；也可以让他交材料来换（mc_trade 里填 take，材料按价目表折抵）。"
+            else:
+                hint = "可以委婉拒绝，或换个便宜些的方案（低等级、更短的时间、更近的地方）。"
+        return (f"好感不足：{player} 现有 {have} 好感，这一单{'至少' if at_least else ''}需要 {cost}。"
                 f"确认卡没有发出，什么都没执行。\n{hint}")
 
     async def _offer(self, tool: str, values: dict, steps: list, card: dict, cost: int,
@@ -457,7 +530,7 @@ class ActionFlow:
         player = values["player"]
         label = mc_tools.spec_of(tool).label
         now = time.monotonic()
-        # 这次动作对好感的**带符号**变化：定价工具是 -cost，收礼是调用方给的 +1。
+        # 这次动作对好感的**带符号**变化：定价工具是 -cost（送礼不走这里，它的 delta 是 AI 填的）。
         # 待确认项与回给 AI 的话术必须用同一个数——算两遍就会各说各话
         # （曾出过「卡片写扣 6、话术说不扣好感」的错）。
         delta = int(karma_delta) if karma_delta is not None else -int(cost)
@@ -520,10 +593,18 @@ class ActionFlow:
                 f"NetherLink: 收到无法匹配的 action_result | 玩家={player} "
                 f"token={token} ok={ok}")
             return
+        await self._settle(item, ok, detail)
+        # 不等玩家点的那种（送礼收下）：工具调用那边正等着这个结果
+        if item.done is not None and not item.done.done():
+            item.done.set_result((ok, detail))
+
+    async def _settle(self, item: PendingAction, ok: bool, detail: str) -> None:
+        """结算的**唯一入口**：只有 ok 才动好感；播报、审计、写回会话都在这一处。"""
+        player = item.player
         if not ok:
             logger.info(
                 f"NetherLink: 动作未执行（MC 端回报失败）| 玩家={player} "
-                f"token={token} 原因={detail or '未说明'}")
+                f"token={item.token} 原因={detail or '未说明'}")
             self._write_audit(player, item.tool, item.server_id, False, detail,
                               item.token, 0)
             await self._append_notice(item, False, detail)
@@ -542,43 +623,51 @@ class ActionFlow:
     # ------------------------------------------------------------------
     def _segments(self, item: PendingAction) -> list:
         if item.tool == "mc_trade":
-            return mc_tools.trade_segments(item.values, item.cost)
+            v = item.values
+            return mc_tools.trade_segments(v["take"], v["give"], v["modify"], item.cost)
         if item.tool == "mc_gift":
-            return mc_tools.gift_segments(item.values)
+            return mc_tools.gift_segments(item.values["items"])
         return []
 
     async def _announce(self, tool: str, values: dict, server_id: str, cost: int,
-                        reject: bool = False, segments: list = ()) -> None:
-        """执行成功后在公屏（+ 绑定群）播报。播报失败不连累扣费 / 执行。"""
+                        segments: list = ()) -> None:
+        """执行成功后在公屏（+ 绑定群）播报。播报失败不连累扣费 / 执行。
+
+        一次可以播几行（送礼是「结果 + AI 的留言」两行），按顺序发。
+        """
         try:
             templates = self.plugin.settings.templates
             player = values["player"]
-            parts = []
+            server = self.plugin.transport.server_display(server_id)
+            lines = []            # [(模板 id, 占位符, 结构化部件)]
             if tool == "mc_trade":
-                tpl = templates.get("action_trade", "")
-                kw = {"summary": mc_tools.segments_text(segments)}
+                lines.append(("action_trade", {"summary": mc_tools.segments_text(segments)}, []))
             elif tool == "mc_gift":
-                tpl = templates.get(
-                    "action_gift_reject" if reject else "action_gift_accept", "")
-                segs = mc_tools.gift_segments(values)
-                kw = {"items": mc_tools.segments_text(segs)}
-                if not reject:
-                    kw["bot"] = self.plugin.settings.mc_bot_name
-                    parts = mc_tools.segments_parts(segs)
+                accept = values["decision"] == "accept"
+                segs = mc_tools.gift_segments(values["items"])
+                lines.append((
+                    "action_gift_accept" if accept else "action_gift_reject",
+                    {"items": mc_tools.segments_text(segs), "delta": _signed(values["delta"])},
+                    # 带真实 ID 的条目才有悬停：收下后那一格空了，只能靠它
+                    mc_tools.segments_parts(segs)))
+                lines.append(("action_gift_say", {"say": values["message"]}, []))
             elif tool == "mc_effect":
-                tpl = templates.get("action_effect", "")
-                kw = {"effect": mc_tools.effect_display_name(values["effect"]),
-                      "duration": mc_tools.format_duration(values["seconds"])}
+                lines.append(("action_effect", {
+                    "effect": mc_tools.effect_display_name(values["effect"]),
+                    "duration": mc_tools.format_duration(values["seconds"])}, []))
             else:
-                tpl = templates.get("action_teleport", "")
-                kw = {"target": values.get("target", "")}
-            kw.update(player=player, cost=cost,
-                      server=self.plugin.transport.server_display(server_id))
-            line = self.plugin.transport.fmt(tpl, **kw) if tpl else ""
-            if line:
+                lines.append(("action_teleport", {"target": values.get("target", "")}, []))
+            for key, kw, parts in lines:
+                tpl = templates.get(key, "")
+                if not tpl:
+                    continue
+                line = self.plugin.transport.fmt(
+                    tpl, **dict(kw, player=player, cost=cost, server=server,
+                                bot=self.plugin.settings.mc_bot_name))
+                if not line:
+                    continue
                 payload = {"type": "bot_reply", "line": line}
                 if parts:
-                    # 公屏那条带物品悬停；要带玩家名，MC 端才知道该读谁的槽位
                     payload["parts"] = parts
                     payload["player"] = player
                 await self.plugin.transport.send_to_mc(payload, server_id)
@@ -615,7 +704,7 @@ class ActionFlow:
         if item.tool == "mc_trade":
             return mc_tools.segments_text(self._segments(item))
         if item.tool == "mc_gift":
-            return "收下 " + mc_tools.segments_text(self._segments(item))
+            return "送礼 " + mc_tools.segments_text(self._segments(item))
         if item.tool == "mc_effect":
             v = item.values
             return "%s,持续 %s" % (mc_tools.effect_display_name(v["effect"]),

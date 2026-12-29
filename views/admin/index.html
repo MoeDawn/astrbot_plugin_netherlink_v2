@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>NetherLink 管理面板</title>
+    <title>netherlink</title>
     <!--
       ⚠️ 静态资源一律**相对路径**（./style.css、./app.js、./icon.svg）：视图内容走
          path-token URL，相对引用会继承路径里的 token，宿主不改写它们；手写绝对路径会 401。
@@ -26,7 +26,7 @@
         <div class="brand">
           <img class="brand__logo" src="./icon.svg" alt="" width="32" height="32" />
           <div class="brand__text">
-            <h1 class="brand__title" id="page-title">NetherLink 管理面板</h1>
+            <h1 class="brand__title" id="page-title">netherlink</h1>
             <p class="brand__sub" id="page-sub">加载中…</p>
           </div>
         </div>
@@ -54,7 +54,7 @@
           <span class="stat__value" id="stat-bindings">—</span>
         </button>
         <button type="button" class="stat" data-goto="prompts">
-          <span class="stat__label">文案已修改</span>
+          <span class="stat__label">模板已修改</span>
           <span class="stat__value" id="stat-prompts">—</span>
         </button>
       </section>
@@ -62,13 +62,13 @@
       <nav class="tabs" id="tabs" aria-label="面板分区">
         <button type="button" class="tab is-active" data-target="servers">在线服务器</button>
         <button type="button" class="tab" data-target="karma">好感度</button>
-        <button type="button" class="tab" data-target="bindings">将游戏id与QQ账号关联</button>
-        <button type="button" class="tab" data-target="diagnostics">配置诊断</button>
+        <button type="button" class="tab" data-target="bindings">账号绑定</button>
+        <button type="button" class="tab" data-target="diagnostics">配置</button>
         <button type="button" class="tab" data-target="players">在线玩家</button>
         <button type="button" class="tab" data-target="audit">指令审计</button>
         <button type="button" class="tab" data-target="actions">工具</button>
         <button type="button" class="tab" data-target="commands">快捷指令</button>
-        <button type="button" class="tab" data-target="prompts">文案</button>
+        <button type="button" class="tab" data-target="prompts">消息模板</button>
       </nav>
 
       <main class="panels">
@@ -154,10 +154,10 @@
           </div>
         </section>
 
-        <!-- ============ 将游戏id与QQ账号关联 ============ -->
+        <!-- ================= 账号绑定 ================= -->
         <section class="panel" id="section-bindings" hidden>
           <div class="panel__head">
-            <h2 class="panel__title">将游戏id与QQ账号关联</h2>
+            <h2 class="panel__title">账号绑定</h2>
             <span class="panel__hint">
               表里的键是游戏 ID，一个 QQ 可以挂多个游戏 ID。未绑定的玩家进服会被拦下
             </span>
@@ -237,18 +237,39 @@
           </div>
         </section>
 
-        <!-- ================= 配置诊断 ================= -->
+          <!-- ========== 配置：配置项表单 + 解析结果，同一个页签 ========== -->
         <section class="panel" id="section-diagnostics" hidden>
           <div class="panel__head">
-            <h2 class="panel__title">配置诊断</h2>
-            <span class="panel__hint">启动日志那条「配置解析结果」的可视化，显示的是<strong>解析之后</strong>的结果</span>
+            <div>
+              <h2 class="panel__title">配置</h2>
+              <p class="panel__hint">
+                配置项在这里改，改完点表单下面的「保存」，保存后插件会自动重载一次；没保存的改动刷新页面会丢。下面两张表是启动日志那条「配置解析结果」的可视化，显示的是<strong>解析之后</strong>的结果
+              </p>
+            </div>
           </div>
+          <p class="msg" id="config-msg" role="status"></p>
+          <div class="cfg-form" id="config-form"></div>
+          <!--
+            🔴 保存栏常驻、不许藏：按钮「有改动才出现」又放在表单最上方时，管理员在长表单下面
+               改完找不到保存（2026-12-27 真机）。没改动时置灰，有改动时写明几项。
+          -->
+          <div class="cfg-savebar" id="config-savebar">
+            <span class="cfg-savebar__text" id="config-savebar-text">没有未保存的改动</span>
+            <div class="cfg-savebar__actions">
+              <button type="button" class="btn" id="config-reload"
+                title="重新读取服务器上的配置；改过还没保存的项会留在表单里">重新读取</button>
+              <button type="button" class="btn" id="config-revert" disabled>撤销改动</button>
+              <button type="button" class="btn btn--primary" id="config-save" disabled>保存改动</button>
+            </div>
+          </div>
+
+          <h3 class="card__title card__title--gap">解析结果</h3>
           <!--
             🔴 必须写明这是「插件加载时」的值：这几项只在插件构造时解析一次，面板读的是内存里的值。
-               管理员改完配置没重载插件时，这里显示的是旧值——不说明的话诊断页会「说假话」。
+               上面改完配置、插件自动重载之后，这里才会变——不说明的话诊断表会「说假话」。
           -->
           <p class="note">
-            显示的是<strong>插件加载时</strong>的生效值。改完配置后需要<strong>重载插件</strong>才会更新，本页不会自动跟着变。
+            显示的是<strong>插件加载时</strong>生效的值。在上面改完配置并保存后，插件自动重载，这两张表会跟着更新。
           </p>
           <p class="msg" id="diagnostics-msg" role="status"></p>
 
@@ -311,7 +332,7 @@
         <section class="panel" id="section-audit" hidden>
           <div class="panel__head">
             <h2 class="panel__title">指令审计</h2>
-            <span class="panel__hint">AI 执行指令的落盘留痕，新的在前。关掉 log_command_audit 时不写</span>
+            <span class="panel__hint">AI 执行指令的落盘留痕，一条指令一行，新的在前。关掉 log_command_audit 时不写</span>
           </div>
 
           <div class="toolbar">
@@ -329,7 +350,7 @@
               value="100"
               placeholder="条数"
               autocomplete="off"
-              aria-label="最多显示多少条"
+              aria-label="最多显示多少条指令"
             />
             <button type="button" class="btn" id="audit-search">查询</button>
             <button type="button" class="btn" id="audit-reload">重新加载</button>
@@ -361,7 +382,7 @@
           <div class="panel__head">
             <h2 class="panel__title">AI 游戏工具</h2>
             <span class="panel__hint">
-              插件内置的 LLM 工具，只读。价格由插件按价目表算，AI 只填参数；说明与价目表在「文案」页改
+              插件内置的 LLM 工具，只读。价格由插件按价目表算，AI 只填参数；说明与价目表在「消息模板」页改
             </span>
           </div>
           <p class="msg" id="actions-msg" role="status"></p>
@@ -393,15 +414,51 @@
         <section class="panel" id="section-commands" hidden>
           <div class="panel__head">
             <h2 class="panel__title">快捷指令</h2>
-            <span class="panel__hint">来自插件配置项 quick_commands，格式 名称|指令|服务器</span>
+            <span class="panel__hint">在这里添加、删除，保存后立即生效；也可以直接改配置项 quick_commands（格式 名称|指令|服务器）</span>
           </div>
 
           <!-- 初始就带 hidden：只有成功拿到 security_note 之后才有内容，避免首屏出现一个空心的警示框 -->
           <p class="note note--security" id="commands-security-note" role="note" hidden></p>
 
+          <div class="toolbar">
+            <button type="button" class="btn" id="commands-reload">重新读取</button>
+          </div>
+
           <p class="msg" id="commands-msg" role="status"></p>
 
           <div class="cmd-list" id="commands-list"></div>
+
+          <!-- 三个格子分开填（用户 2026-12-28 指定），点「添加」把整张列表写回配置项；列表没读出来时按钮置灰 -->
+          <div class="card card--sub">
+            <h3 class="card__title">添加一条</h3>
+            <div class="fields">
+              <input
+                type="text"
+                class="input"
+                id="commands-new-name"
+                placeholder="名字（按钮上显示的字）"
+                autocomplete="off"
+              />
+              <input
+                type="text"
+                class="input input--grow"
+                id="commands-new-cmd"
+                placeholder="内容（MC 指令，不带开头的斜杠，如 weather clear）"
+                autocomplete="off"
+              />
+              <input
+                type="text"
+                class="input"
+                id="commands-new-server"
+                placeholder="发往的服务器（可留空）"
+                autocomplete="off"
+              />
+              <button type="button" class="btn btn--primary" id="commands-add">添加</button>
+            </div>
+            <p class="hint" id="commands-server-hint">
+              服务器填 AstrBot 配置里 ws_ports 冒号前面的显示名（或那台服的上报名）；留空时只有恰好一台服在线才会发送。
+            </p>
+          </div>
 
           <div class="output" id="commands-output" hidden>
             <h3 class="output__title" id="commands-output-title">执行结果</h3>
@@ -410,11 +467,11 @@
           </div>
         </section>
 
-        <!-- ================= 文案（提示词与消息模板） ================= -->
+        <!-- ================= 消息模板（提示词与文案） ================= -->
         <section class="panel" id="section-prompts" hidden>
           <div class="panel__head">
             <div>
-              <h2 class="panel__title">文案</h2>
+              <h2 class="panel__title">消息模板</h2>
               <p class="panel__hint" id="prompts-intro">
                 提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。物品价目表在「价目表」分组里。
               </p>
@@ -434,7 +491,7 @@
           <p class="msg" id="prompts-msg" role="status"></p>
 
           <div class="split">
-            <aside class="groupnav" id="prompts-groups" aria-label="文案分组"></aside>
+            <aside class="groupnav" id="prompts-groups" aria-label="消息模板分组"></aside>
             <div class="entries" id="prompts-list"></div>
           </div>
         </section>
@@ -444,9 +501,11 @@
     <div class="toasts" id="toasts" aria-live="polite"></div>
 
     <!--
-      🔴 三个二次确认对话框。对应的后端路由都**刻意不收** confirm 之类的形式参数
+      🔴 四个二次确认对话框。对应的后端路由都**刻意不收** confirm 之类的形式参数
          （那种布尔值总能被构造出来），拦人的责任整个落在这块结构上：
          「触发器只开对话框」+「下发请求的函数只被对话框里的确认按钮引用」，两条缺一不可。
+         保存配置也要确认：它改的是整个插件的运行方式，而且保存后插件会自动重载，
+         机器人与 MC 服务器会断开几秒。
     -->
     <dialog class="dialog" id="bindings-migrate-dialog" aria-labelledby="bindings-migrate-dialog-title">
       <h3 class="dialog__title" id="bindings-migrate-dialog-title">确认迁移好感记录？</h3>
@@ -467,9 +526,9 @@
     </dialog>
 
     <dialog class="dialog" id="prompts-reset-dialog" aria-labelledby="prompts-reset-dialog-title">
-      <h3 class="dialog__title" id="prompts-reset-dialog-title">把全部文案恢复为默认？</h3>
+      <h3 class="dialog__title" id="prompts-reset-dialog-title">把全部提示词与消息模板恢复为默认？</h3>
       <p class="dialog__text">
-        提示词、价目表与消息模板一共 37 条，全部会回到插件自带的默认值。
+        提示词、价目表与消息模板一共 38 条，全部会回到插件自带的默认值。
       </p>
       <p class="dialog__text dialog__text--warn">
         你保存过的改动会被<strong>覆盖</strong>，且没有撤销按钮。只想恢复某一条的话，关掉这个对话框，用那条卡片上的「恢复默认」。
@@ -480,10 +539,34 @@
       </div>
     </dialog>
 
+    <dialog class="dialog" id="config-save-dialog" aria-labelledby="config-save-dialog-title">
+      <h3 class="dialog__title" id="config-save-dialog-title">保存这些配置改动？</h3>
+      <p class="dialog__text" id="config-save-list"></p>
+      <p class="dialog__text">
+        保存后插件会<strong>自动重载</strong>：QQ 群里的机器人会断开几秒再回来，MC 服务器会在十几秒内自动重连。
+        改了端口或 Token 的话，要把 MC 端插件的配置改成一样的才连得上。
+      </p>
+      <p class="dialog__text dialog__text--warn">
+        没有撤销按钮：改错了回到这一页再改回去，或者点每项旁边的「恢复默认」。
+      </p>
+      <div class="dialog__actions">
+        <button type="button" class="btn" id="config-save-cancel">取消</button>
+        <button type="button" class="btn btn--primary" id="config-save-confirm">确认保存</button>
+      </div>
+    </dialog>
+
     <dialog class="dialog dialog--wide" id="prompt-preview-dialog" aria-labelledby="prompt-preview-title">
       <h3 class="dialog__title" id="prompt-preview-title">预览</h3>
       <p class="dialog__text">用示例值渲染，只看排版与占位符位置；运行期内容以实际对话为准。</p>
       <pre class="output__body" id="prompt-preview-body"></pre>
+      <!-- 有颜色可显示时才出现：一句说明 + 折起来的原文（纯文本的模板看不到这两样） -->
+      <p class="hint" id="prompt-preview-hint" hidden>
+        带 § 颜色码的部分按游戏里的效果显示；组件上的点击 / 悬停事件用小标签标出。
+      </p>
+      <details class="mc-raw" id="prompt-preview-raw-box" hidden>
+        <summary>看原文</summary>
+        <pre class="output__body" id="prompt-preview-raw"></pre>
+      </details>
       <div class="dialog__actions">
         <button type="button" class="btn" id="prompt-preview-close">关闭</button>
       </div>

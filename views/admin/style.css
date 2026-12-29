@@ -45,6 +45,14 @@
   box-sizing: border-box;
 }
 
+/* 🔴 hidden 属性要压过本文件里的一切 display 规则。
+   浏览器默认样式里的 [hidden] { display: none } 排在最后：本文件给 .pill 写了
+   display: inline-flex，胶囊上的 hidden 就此失效——「已修改」「未保存」两枚胶囊一直
+   显示在每张卡片上（2026-12-27）。这里带 !important，写在前面的规则才压不住它。 */
+[hidden] {
+  display: none !important;
+}
+
 html {
   scroll-padding-top: 72px;
 }
@@ -685,6 +693,110 @@ code {
   font-family: var(--nl-mono);
 }
 
+/* ---------------- 消息模板预览：按游戏里的效果显示颜色 ---------------- */
+
+/* 有颜色或样式的预览放在深色底上（游戏里聊天的底是深色的，白字、暗色字都按实际效果看） */
+.output__body.preview--game {
+  border-color: rgba(255, 255, 255, 14%);
+  background: rgb(12 12 12 / 92%);
+  color: #ffffff;
+}
+
+.mc-black { color: #000000; }
+.mc-dark_blue { color: #0000aa; }
+.mc-dark_green { color: #00aa00; }
+.mc-dark_aqua { color: #00aaaa; }
+.mc-dark_red { color: #aa0000; }
+.mc-dark_purple { color: #aa00aa; }
+.mc-gold { color: #ffaa00; }
+.mc-gray { color: #aaaaaa; }
+.mc-dark_gray { color: #555555; }
+.mc-blue { color: #5555ff; }
+.mc-green { color: #55ff55; }
+.mc-aqua { color: #55ffff; }
+.mc-red { color: #ff5555; }
+.mc-light_purple { color: #ff55ff; }
+.mc-yellow { color: #ffff55; }
+.mc-white { color: #ffffff; }
+
+.mc-bold {
+  font-weight: 700;
+}
+
+.mc-italic {
+  font-style: italic;
+}
+
+.mc-underline {
+  text-decoration: underline;
+}
+
+.mc-strike {
+  text-decoration: line-through;
+}
+
+/* 混淆（§k）：游戏里是跳动的乱码，这里糊一层表示「这段看不清」 */
+.mc-obfuscated {
+  filter: blur(2.5px);
+}
+
+/* 组件上的点击 / 悬停事件：游戏里看不见，用小标签标出来 */
+.mc-ev {
+  display: inline-block;
+  margin: 0 2px;
+  padding: 0 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.6;
+  opacity: 0.85;
+}
+
+/* 「仅游戏内显示、踢出界面没有这句」这类说明 */
+.mc-note {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+/* 两段各自的标题（游戏内 / 被踢出时） */
+.mc-cap {
+  display: block;
+  margin-bottom: 4px;
+  font: inherit;
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+/* 「看原文」的折叠 */
+.mc-raw {
+  margin-top: 10px;
+}
+
+.mc-raw > summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+
+/* 一行快捷指令：左边是点了执行的那个按钮，右边是「删除」 */
+.cmd-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cmd-del {
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
+/* 第一下点击只是「上膛」：按钮变成「再点一次删除」，底色提醒一下 */
+.cmd-del[data-armed="1"] {
+  border-color: var(--nl-error);
+  background: var(--nl-error-soft);
+}
+
 .output {
   margin-top: 16px;
   padding: 12px 14px;
@@ -925,6 +1037,145 @@ code {
 }
 
 /* ---------------- 对话框 ---------------- */
+
+/* ---------------- 配置项表单（「配置」页签） ---------------- */
+.cfg-form {
+  display: grid;
+  gap: 14px;
+}
+.cfg__group {
+  padding: 14px 16px 10px;
+  border: 1px solid var(--nl-border);
+  border-radius: var(--nl-radius-sm);
+  background: var(--nl-surface-2);
+}
+.cfg__group-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.cfg__group-hint {
+  margin: 2px 0 0;
+  color: var(--nl-text-2);
+  font-size: 12.5px;
+}
+.cfg__items {
+  display: grid;
+  gap: 10px;
+  margin-top: 10px;
+}
+.cfg {
+  padding: 10px 12px;
+  border: 1px solid var(--nl-border);
+  border-left: 3px solid var(--nl-border);
+  border-radius: var(--nl-radius-sm);
+  background: var(--nl-surface);
+}
+.cfg--dirty {
+  border-left-color: var(--nl-primary);
+}
+.cfg__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+.cfg__label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.cfg__name {
+  font-weight: 600;
+}
+.cfg__key {
+  font-weight: 500;
+}
+.cfg__meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.cfg__default {
+  color: var(--nl-text-2);
+  font-size: 12px;
+}
+.cfg__hint {
+  margin: 4px 0 8px;
+  color: var(--nl-text-2);
+  font-size: 12.5px;
+}
+.cfg__control {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.cfg__input {
+  flex: 1 1 280px;
+  max-width: 520px;
+}
+.cfg__input[type="number"] {
+  flex: 0 1 160px;
+  font-variant-numeric: tabular-nums;
+}
+.cfg__area {
+  flex: 1 1 100%;
+  min-height: 64px;
+  font-family: var(--nl-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  resize: vertical;
+}
+.cfg__check {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  cursor: pointer;
+}
+.cfg__checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--nl-primary);
+  cursor: pointer;
+}
+/* 保存栏：常驻在表单下面；页面比视口长时吸在底边，改到哪儿都看得见（不许改成「有改动才出现」） */
+.cfg-savebar {
+  position: sticky;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--nl-border);
+  border-radius: var(--nl-radius);
+  background: var(--nl-surface);
+  box-shadow: var(--nl-shadow);
+}
+.cfg-savebar__text {
+  color: var(--nl-text-2);
+  font-size: 13px;
+}
+.cfg-savebar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.cfg-savebar--dirty {
+  border-color: var(--nl-primary);
+}
+.cfg-savebar--dirty .cfg-savebar__text {
+  color: var(--nl-text);
+  font-weight: 600;
+}
 
 .dialog {
   max-width: 540px;

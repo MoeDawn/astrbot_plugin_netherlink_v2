@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """提示词与消息模板的默认值与元数据。
 
-面板「文案」页管理的 37 条文本（17 条提示词 + 20 条消息模板）在这里且只在这里有默认值，
+面板「消息模板」页管理的 38 条文本（17 条提示词 + 21 条消息模板）在这里且只在这里有默认值，
 `prompt_store.PromptStore` 读它铺底、校验与恢复默认都按 `PROMPT_SPECS` 走。
 
 AI 不出任何价格：工具说明里没有公式，价目表是单独一条文本（`item_price_table`），
@@ -10,11 +10,12 @@ AI 不出任何价格：工具说明里没有公式，价目表是单独一条�
 
 # ---- 提示词 ----
 
-# 每轮对话都注入；{karma_min}/{karma_max}/{karma_initial} 按配置替换成实际数值
+# 每轮对话都注入。默认**不**向 AI 报上下限与初始值（用户要求，2026-12-27）：只说好感是货币、
+# 对话造成的增减不超过 2。管理员想报数，在这条里写 {karma_min} / {karma_max} / {karma_initial}，
+# 注入时仍会换成实际数值（nl_prompt.render_karma_rules）。
 DEFAULT_KARMA_RULES = """\
 [好感度规则]
-你与每位群友/玩家各有好感值,初始 {karma_initial},最低 {karma_min},最高 {karma_max}.
-对话带来的好感变化每次不超过 2."""
+好感值是玩家在你这里的货币,因为对话造成的好感值增减不超过 2."""
 
 # mc_command 的工具描述。拒绝类必须在 AI 决定用不用工具之前就被看到，所以留在描述里；
 # 怎么收费放进 cost 参数说明（三行）。
@@ -46,16 +47,22 @@ delta 为 0 只查询,正数增加,负数扣除.增减依据见好感度规则."
 DEFAULT_MC_TRADE_TOOL_DESC = """\
 给玩家物品、交换物品、修改玩家身上的物品(改名/附魔/属性/说明),都用它.玩家送礼用 mc_gift.
 价格由插件按价目表算,你不用算.玩家白拿东西要花他的好感;让他交材料可以抵扣.好感不够时工具会告诉你,你可以改收材料或拒绝.
+收材料、改他身上的东西都不用查槽位:填物品 id 和数量,或者 from 填 hand(他拿在手上的那组);插件自己找,分不清是哪一组时会告诉你.
+给东西时可以顺手写一句 lore 留言(components 里写 lore),玩家喜欢带留言的东西.
 调用后只发一张私聊确认卡,此刻什么都没发生;玩家点了才执行,不要说"已经给你了".
 例:"给我一把钻石剑";"用 8 个绿宝石换一颗海洋之心".
 {price_table}"""
 
 DEFAULT_MC_GIFT_TOOL_DESC = """\
-玩家要把东西送给你时使用.先按下面的标准判断是礼物还是垃圾,再填 decision:
-- 礼物(填 accept):花了心思或本身有价值,如稀有物、打到的战利品、有纪念意义的东西.
-- 垃圾(填 reject):随手可得的(泥土,石头,沙子,圆石),或刷怪塔、机器能量产的成组物品(铁锭,火药,花).成组倾倒一律 reject.
-accept 先用 mc_inspect 查到槽位,items 每项填 slot、count、display_name;reject 只填 display_name 和 count.
-accept 会发一张私聊确认卡,玩家点了才收,收下后他的好感 +1;reject 立刻生效,不动他的东西,好感不变.两种都会在公屏播报.
+玩家要把东西送给你时使用.先按下面的标准判断是礼物还是垃圾:
+- 礼物(收下):花了心思或本身有价值,如稀有物、打到的战利品、有纪念意义的东西.
+- 垃圾(婉拒):随手可得的(泥土,石头,沙子,圆石),或刷怪塔、机器能量产的成组物品(铁锭,火药,花).成组倾倒一律婉拒.
+然后填三个判断:
+- decision:收下填 accept,婉拒填 reject.
+- delta:这次他的好感怎么变,正数加、负数减,你按东西的价值定;随手可得的填负数或 0.
+- message:一句话留言,会跟在公屏播报后面,像你当面说的那句.收下如"勉为其难收下这份心意吧",婉拒如"这种垃圾也亏你拿得出手".
+items 填他送的东西:他拿在手上送的不用填;说了是什么就填 id 和 count;婉拒时不知道是什么也要写出 display_name.槽位不用你找.
+调用后立刻生效,没有确认卡:收下会直接拿走那些东西(只拿普通的,分不清是哪一组就不拿);两种都会在公屏和群里播报.
 判断完回一句话就好,不要再调别的工具."""
 
 DEFAULT_MC_EFFECT_TOOL_DESC = """\
@@ -74,9 +81,11 @@ DEFAULT_MC_TELEPORT_PLACE_DESC = """\
 - x,y,z:玩家给出的坐标,跨维度再填 dimension.
 结构只在玩家当前维度里找,落点自动取地面."""
 
+# 第六轮起 mc_trade / mc_gift 自己会按整包清单找槽位，不必先查；加减附魔也由 MC 端在
+# 真物品上合并（enchant_add / enchant_remove），AI 同样不必先查原有的
 DEFAULT_MC_INSPECT_TOOL_DESC = """\
-查玩家背包里有什么.只读,不消耗好感.不确定就先查,不要猜.
-返回每件物品的槽位,显示名,物品 ID,数量,附魔/属性/说明.改/换/收他的东西之前(mc_trade、mc_gift),先用它查清槽位."""
+查玩家背包里有什么.只读,不消耗好感.
+返回每件物品的槽位,显示名,物品 ID,数量,附魔/属性/说明.玩家问自己有什么时用;mc_trade、mc_gift 会自己找到槽位,加减附魔由插件合并,都不用先查."""
 
 # 物品价目表：每行「物品ID=单价」。带 * 的是通配符（按物品 ID 的路径匹配），
 # 精确条目优先、通配符里取最长的；`*=3` 是其余物品的默认价。
@@ -168,12 +177,14 @@ DEFAULT_ADVANCEMENT_PROMPT = """\
 DEFAULT_NETHERLINK_CONTEXT_QQ = """\
 <netherlink_context>
 当前发起者:{identity},{is_admin}{binding}
+当前好感:{karma}
 </netherlink_context>"""
 
 DEFAULT_NETHERLINK_CONTEXT_GAME = """\
 <netherlink_context>
 你位于 Minecraft 服务器:{server}
 当前发起者:{identity},{is_admin}{binding}
+当前好感:{karma}
 玩家消息来自游戏公屏.
 给物品/送礼/换物品/改物品/传送/药水效果用专用工具(mc_trade、mc_gift、mc_teleport、mc_effect),价格由插件算;其余需求(时间/天气/游戏规则)再用 mc_command.
 </netherlink_context>"""
@@ -205,8 +216,9 @@ DEFAULT_SERVER_OFFLINE = "[{server}] 服务器已断开"
 # 工具执行完成后的播报（公屏与群里的纯文本）。
 # {items} / {summary} 是显示名 × 数量；公屏那条另发结构化部件，带物品悬停。
 DEFAULT_ACTION_TRADE = "{player} {summary}"
-DEFAULT_ACTION_GIFT_ACCEPT = "{player} 送出了 {items},{bot} 收下了这份心意(好感 +1)"
-DEFAULT_ACTION_GIFT_REJECT = "{player} 送出的 {items} 被婉拒了"
+DEFAULT_ACTION_GIFT_ACCEPT = "{player} 向 {bot} 赠送了 {items},被接受了, 好感值 {delta}!"
+DEFAULT_ACTION_GIFT_REJECT = "{player} 向 {bot} 赠送了 {items},被拒绝了, 好感值 {delta}!"
+DEFAULT_ACTION_GIFT_SAY = "\"{say}\""
 DEFAULT_ACTION_EFFECT = "{player} 获得效果 {effect},持续 {duration}"
 DEFAULT_ACTION_TELEPORT = "{player} 被传送到了 {target}"
 
@@ -232,7 +244,7 @@ def _spec(pid, kind, group, title, desc, default, placeholders=(), tkey="",
     }
 
 
-# 面板「文案」页的分组与展示顺序：(分组, 一句说明)
+# 面板「消息模板」页的分组与展示顺序：(分组, 一句说明)
 PROMPT_GROUPS = (
     ("好感度", "每轮对话都注入给 AI"),
     ("身份上下文", "随用户消息临时注入,不进系统提示词"),
@@ -253,17 +265,17 @@ _MC = "mc_command"
 
 PROMPT_SPECS = (
     _spec("karma_rules", "prompt", "好感度", "好感度规则",
-          "每轮对话都注入;{karma_min} {karma_max} {karma_initial} 会换成配置里的数值",
+          "每轮对话都注入;默认不写上下限与初始值,想写就插入 {karma_min} {karma_max} {karma_initial}",
           DEFAULT_KARMA_RULES, ("{karma_min}", "{karma_max}", "{karma_initial}")),
     _spec(_CTX_QQ, "prompt", "身份上下文", "QQ 侧身份上下文",
-          "QQ 群对话时注入",
-          DEFAULT_NETHERLINK_CONTEXT_QQ, _CTX_REQUIRED + ("{binding}",),
-          tag="netherlink_context", required=_CTX_REQUIRED),
+          "QQ 群对话时注入;{karma} 会换成发起者当前的好感",
+          DEFAULT_NETHERLINK_CONTEXT_QQ, _CTX_REQUIRED + ("{binding}", "{karma}"),
+          tag="netherlink_context", required=_CTX_REQUIRED + ("{karma}",)),
     _spec(_CTX_GAME, "prompt", "身份上下文", "游戏侧身份上下文",
-          "游戏内对话时注入",
+          "游戏内对话时注入;{karma} 会换成发起者当前的好感",
           DEFAULT_NETHERLINK_CONTEXT_GAME,
-          ("{server}",) + _CTX_REQUIRED + ("{binding}",),
-          tag="netherlink_context", required=_CTX_REQUIRED),
+          ("{server}",) + _CTX_REQUIRED + ("{binding}", "{karma}"),
+          tag="netherlink_context", required=_CTX_REQUIRED + ("{karma}",)),
     _spec("mc_trade_tool_desc", "prompt", "工具说明", "mc_trade 工具描述",
           "AI 判断给物品、交换、改物品时该怎么填;{price_table} 会换成价目表",
           DEFAULT_MC_TRADE_TOOL_DESC, ("{price_table}",),
@@ -316,7 +328,7 @@ PROMPT_SPECS = (
           "群友看到的死亡消息;{message} 是原版死亡消息",
           DEFAULT_DEATH, ("{server}", "{message}"), tkey="death"),
     _spec("template_server_online", "template", "群推送", "服务器上线播报",
-          "MC 服务器连上 AstrBot 时推送到群;断线 30 秒内的重连不播",
+          "MC 服务器连上 AstrBot 时推送到群;断线 30 秒内的重连不播;插件重载或 AstrBot 重启后的重连也不播",
           DEFAULT_SERVER_ONLINE, ("{server}",), tkey="server_online"),
     _spec("template_server_offline", "template", "群推送", "服务器下线播报",
           "MC 服务器断开 30 秒后推送到群",
@@ -354,13 +366,19 @@ PROMPT_SPECS = (
           DEFAULT_ACTION_TRADE, ("{player}", "{summary}", "{cost}", "{server}"),
           tkey="action_trade"),
     _spec("template_action_gift_accept", "template", "动作", "收礼播报",
-          "收下礼物后的播报;{items} 是显示名 × 数量,{bot} 是机器人在游戏里的名字",
+          "收下礼物后的播报;{items} 是显示名 × 数量,{bot} 是机器人在游戏里的名字,"
+          "{delta} 是好感变化(带正负号)",
           DEFAULT_ACTION_GIFT_ACCEPT,
-          ("{player}", "{items}", "{bot}", "{server}"), tkey="action_gift_accept"),
+          ("{player}", "{items}", "{delta}", "{bot}", "{server}"),
+          tkey="action_gift_accept"),
     _spec("template_action_gift_reject", "template", "动作", "婉拒播报",
-          "拒收后的播报;东西不动,好感不变",
-          DEFAULT_ACTION_GIFT_REJECT, ("{player}", "{items}", "{server}"),
+          "婉拒后的播报;东西不动;{delta} 是好感变化(带正负号)",
+          DEFAULT_ACTION_GIFT_REJECT,
+          ("{player}", "{items}", "{delta}", "{bot}", "{server}"),
           tkey="action_gift_reject"),
+    _spec("template_action_gift_say", "template", "动作", "送礼留言播报",
+          "AI 的那句留言,跟在送礼结果后面单独一行;{say} 是 AI 写的话",
+          DEFAULT_ACTION_GIFT_SAY, ("{say}",), tkey="action_gift_say"),
     _spec("template_action_effect", "template", "动作", "效果完成播报",
           "{effect} 是效果中文名,{duration} 如「10 分钟」「永久」",
           DEFAULT_ACTION_EFFECT,

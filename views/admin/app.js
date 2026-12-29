@@ -1,5 +1,5 @@
 /*
- * NetherLink 管理面板（AstrBot 插件视图）。
+ * netherlink 管理面板（AstrBot 插件视图；页面名与 metadata.yaml 里 view 的 title 一致）。
  *
  * 桥接硬约束（对照 AstrBot v4.30.5 的 plugin_page_bridge.js 与 plugin_page_service.py）：
  *   1. 本文件是**外部 module 文件**：内联脚本无法同步访问桥接对象。
@@ -23,10 +23,24 @@ const state = {
   bindingsQuery: "",
   // 诊断与在线玩家失败时要与「拿到了空数据」区分开，所以用 null 表示「没读到」。
   diagnostics: null,
+  // 配置页签。dirty 是 {配置项键: true}：控件里的值与已保存的值不同；
+  // polling 为真时正在等插件重载，这段时间不许再改也不许再保存。
+  config: {
+    instance: "",
+    groups: [],
+    items: [],
+    byKey: {},
+    dirty: {},
+    polling: false,
+  },
   players: null,
   audit: [],
   auditQuery: "",
   commands: [],
+  // 列表读成功过才允许添加 / 删除：整表保存会把「现在列表里的」原样写回配置，列表都没读到就允许添加，
+  // 等于用一条新指令把管理员原有的全部快捷指令冲掉
+  commandsLoaded: false,
+  commandsLimit: 0,
   prompts: {
     groups: [],
     items: [],
@@ -145,6 +159,15 @@ function errorText(error) {
     return error.message;
   }
   return String(error);
+}
+
+/**
+ * 保存被拒的原因。桥接把服务端 `{"status":"error","message":…}` 的 message 原样放进 Error，
+ * 而后端的报错**已经带了**「没有保存：」——面板再叠一句就成了「没有保存：没有保存：…」。
+ */
+function saveErrorText(error) {
+  const reason = errorText(error);
+  return reason.startsWith("没有保存") ? reason : "没有保存：" + reason;
 }
 
 function openDialog(id) {
@@ -386,7 +409,7 @@ async function deleteKarmaValue(key, buttons) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 绑定管理                                                            */
+/* 账号绑定                                                            */
 /* ------------------------------------------------------------------ */
 
 async function loadBindings(quiet) {
@@ -582,7 +605,7 @@ async function runMigrateConfirm() {
 }
 
 /* ------------------------------------------------------------------ */
-/* 配置诊断                                                            */
+/* 配置项                                                              */
 /* ------------------------------------------------------------------ */
 
 /** 空名单 / 空映射在诊断页上写什么——与启动日志同口径。 */
@@ -597,7 +620,7 @@ async function loadDiagnostics() {
   } catch (error) {
     state.diagnostics = null;
     renderDiagnostics();
-    setMessage(msg, "读取配置诊断失败：" + errorText(error), "error");
+    setMessage(msg, "读取解析结果失败：" + errorText(error), "error");
     return;
   }
   // 返回体不是对象时也当成「没读到」，别解引用到 undefined 上还渲染出一副正常样子。
@@ -705,6 +728,368 @@ function diagnosticsGroups(groups) {
     parts.push(name && name !== id ? id + "（" + name + "）" : String(id));
   }
   return parts.join("、");
+}
+
+/* ------------------------------------------------------------------ */
+/* 配置项（与解析结果同一个页签）                                      */
+/* ------------------------------------------------------------------ */
+
+const CONFIG_SAVE_DIALOG_ID = "config-save-dialog";
+
+// 保存后插件会重载（重载期间接口会断一下）：隔一会儿读一次配置，实例编号变了就是重载完了。
+const CONFIG_POLL_FIRST_MS = 1500;
+const CONFIG_POLL_STEP_MS = 1000;
+const CONFIG_POLL_TRIES = 20;
+
+// 有没保存的改动时，刷新或关页面前让浏览器问一句。面板嵌在 AstrBot 的 iframe 里时浏览器未必会弹，
+// 所以保存栏必须常驻可见，不能指望这一句。
+if (typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", (event) => {
+    if (!Object.keys(state.config.dirty).length) {
+      return;
+    }
+    event.preventDefault();
+    event.returnValue = "";
+  });
+}
+
+function configDefaultText(item) {
+  if (item.type === "bool") {
+    return item.default ? "默认开启" : "默认关闭";
+  }
+  if (item.type === "list") {
+    const list = Array.isArray(item.default) ? item.default : [];
+    return list.length ? "默认：" + list.join("、") : "默认留空";
+  }
+  return item.default === "" ? "默认留空" : "默认 " + item.default;
+}
+
+/** 把一个值写进控件。 */
+function configWrite(item, field, value) {
+  if (item.type === "bool") {
+    field.checked = !!value;
+    return;
+  }
+  if (item.type === "list") {
+    field.value = (Array.isArray(value) ? value : []).join("\n");
+    return;
+  }
+  field.value = value === null || value === undefined ? "" : String(value);
+}
+
+/** 控件里的值 → 要发给服务端的 JSON 值。整数项填得不像整数就原样发，由服务端拒绝并说明原因。 */
+function configRead(item, field) {
+  if (item.type === "bool") {
+    return !!field.checked;
+  }
+  if (item.type === "int") {
+    const text = String(field.value).trim();
+    return /^[+-]?\d+$/.test(text) ? Number(text) : text;
+  }
+  if (item.type === "list") {
+    return String(field.value).split("\n").map((line) => line.trim()).filter(Boolean);
+  }
+  return String(field.value);
+}
+
+function configSame(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function applyConfigData(data) {
+  const c = state.config;
+  const source = data && typeof data === "object" ? data : {};
+  c.instance = source.instance || "";
+  c.groups = Array.isArray(source.groups) ? source.groups : [];
+  c.items = Array.isArray(source.items) ? source.items : [];
+  c.byKey = {};
+  for (const item of c.items) {
+    c.byKey[item.key] = item;
+  }
+}
+
+/** condition 引用的项**现在**的值（读控件，不读已保存的值）：开关一拨，依赖它的项立刻出现或消失。 */
+function configVisible(item) {
+  const condition = item.condition || {};
+  return Object.keys(condition).every((key) => {
+    const other = state.config.byKey[key];
+    const now = other && other.field ? configRead(other, other.field) : (other ? other.value : undefined);
+    return configSame(now, condition[key]);
+  });
+}
+
+/** 比对控件与已保存的值：标出改动、按条件显隐、更新保存与撤销按钮。 */
+function syncConfig() {
+  const c = state.config;
+  c.dirty = {};
+  for (const item of c.items) {
+    const dirty = !configSame(configRead(item, item.field), item.value);
+    if (dirty) {
+      c.dirty[item.key] = true;
+    }
+    item.row.classList.toggle("cfg--dirty", dirty);
+    item.pill.hidden = !item.edited;
+    item.btnReset.hidden = !item.edited && !dirty;
+  }
+  // 条件可能引用排在后面的项：等每项的值都读过一遍再显隐。
+  for (const item of c.items) {
+    item.row.hidden = !configVisible(item);
+  }
+  const count = Object.keys(c.dirty).length;
+  // 🔴 保存栏常驻：没改动时置灰，有改动时写明几项。不许改回「有改动才出现」——
+  //    按钮藏在长表单最上方，管理员在下面改完根本找不到（2026-12-27 真机）。
+  const save = byId("config-save");
+  const idle = c.polling || !count;
+  save.disabled = idle;
+  save.textContent = count ? "保存 " + count + " 项改动…" : "保存改动";
+  save.title = count ? "" : "还没有改动";
+  byId("config-revert").disabled = idle;
+  byId("config-savebar-text").textContent = count
+    ? "有 " + count + " 项改动还没保存，点「保存」才会写入。"
+    : "没有未保存的改动";
+  byId("config-savebar").classList.toggle("cfg-savebar--dirty", count > 0);
+}
+
+/**
+ * 一项配置的整行。`drafts` 是改过还没保存的值（见 configDrafts）：有就写回控件，别被刷新冲掉。
+ */
+function configRow(item, drafts) {
+  const row = el("div", "cfg");
+
+  const head = el("div", "cfg__head");
+  const label = el("div", "cfg__label");
+  label.appendChild(el("span", "cfg__name", item.description));
+  label.appendChild(el("code", "cfg__key", item.key));
+  const pill = el("span", "pill pill--accent", "已改过");
+  label.appendChild(pill);
+  head.appendChild(label);
+
+  const meta = el("div", "cfg__meta");
+  meta.appendChild(el("span", "cfg__default", configDefaultText(item)));
+  const field = document.createElement(item.type === "list" ? "textarea" : "input");
+  const btnReset = button("恢复默认", "btn", () => {
+    configWrite(item, field, item.default);
+    syncConfig();
+  });
+  meta.appendChild(btnReset);
+  head.appendChild(meta);
+  row.appendChild(head);
+
+  if (item.hint) {
+    row.appendChild(el("p", "cfg__hint", item.hint));
+  }
+
+  const control = el("div", "cfg__control");
+  if (item.type === "bool") {
+    field.type = "checkbox";
+    field.className = "cfg__checkbox";
+    const wrap = el("label", "cfg__check");
+    wrap.append(field, el("span", "", "开启"));
+    control.appendChild(wrap);
+  } else if (item.type === "list") {
+    field.className = "input cfg__area";
+    field.rows = Math.min(8, Math.max(2, (Array.isArray(item.value) ? item.value.length : 0) + 1));
+    field.spellcheck = false;
+    control.appendChild(field);
+  } else {
+    field.className = "input cfg__input";
+    field.type = item.secret ? "password" : (item.type === "int" ? "number" : "text");
+    field.autocomplete = "off";
+    control.appendChild(field);
+    if (item.secret) {
+      // Token 之类默认打码；要看一眼再点一下，不把明文一直摆在屏幕上。
+      const eye = button("显示", "btn", () => {
+        const show = field.type === "password";
+        field.type = show ? "text" : "password";
+        eye.textContent = show ? "隐藏" : "显示";
+      });
+      control.appendChild(eye);
+    }
+  }
+  // 刷新 / 重新读取时把改过还没保存的值留在控件里，别把管理员的改动冲掉
+  configWrite(item, field, drafts && Object.prototype.hasOwnProperty.call(drafts, item.key)
+    ? drafts[item.key] : item.value);
+  field.setAttribute("aria-label", item.description);
+  row.appendChild(control);
+
+  item.row = row;
+  item.field = field;
+  item.pill = pill;
+  item.btnReset = btnReset;
+  field.addEventListener(item.type === "bool" ? "change" : "input", syncConfig);
+  return row;
+}
+
+/** 表单里改过还没保存的值：{配置项键: 控件里的值}。刷新 / 重新读取时带着重画，改动不会被冲掉。 */
+function configDrafts() {
+  const drafts = {};
+  for (const item of state.config.items) {
+    if (item.field) {
+      const now = configRead(item, item.field);
+      if (!configSame(now, item.value)) {
+        drafts[item.key] = now;
+      }
+    }
+  }
+  return drafts;
+}
+
+/**
+ * 按 state.config 重画表单。`drafts`（见 configDrafts）里的项写回控件里的值；不带它就是
+ * 以服务器上的现值为准（保存后的重读必须这样：服务器可能把值裁过）。
+ */
+function renderConfigForm(drafts) {
+  const form = byId("config-form");
+  const c = state.config;
+  form.replaceChildren();
+  if (!c.items.length) {
+    form.appendChild(el("p", "empty empty--block", "没能读到配置项（原因见上面的红字）。"));
+    syncConfig();
+    return;
+  }
+  for (const group of c.groups) {
+    const box = el("section", "cfg__group");
+    box.appendChild(el("h3", "cfg__group-title", group.title));
+    if (group.hint) {
+      box.appendChild(el("p", "cfg__group-hint", group.hint));
+    }
+    const items = el("div", "cfg__items");
+    for (const item of c.items) {
+      if (item.group === group.name) {
+        items.appendChild(configRow(item, drafts));
+      }
+    }
+    box.appendChild(items);
+    form.appendChild(box);
+  }
+  syncConfig();
+}
+
+/**
+ * 读配置并重画表单。`keepDrafts` 为真时（顶栏「刷新」、「重新读取」）改过还没保存的值留在控件里 ——
+ * 刷新不该把管理员正在改的东西冲掉；保存后的重读不带它，要以服务器上的现值为准。
+ */
+async function loadConfig(quiet, keepDrafts) {
+  const msg = byId("config-msg");
+  if (!quiet) {
+    setMessage(msg, "读取中…", "busy");
+  }
+  const drafts = keepDrafts ? configDrafts() : {};
+  let data;
+  try {
+    data = await bridge.apiGet("config");
+  } catch (error) {
+    if (Object.keys(drafts).length && state.config.items.length) {
+      // 表单里还有没保存的改动：读失败就别动它，改动比「空状态」金贵
+      syncConfig();
+      setMessage(msg, "读取配置项失败：" + errorText(error) + "（表单和你没保存的改动都还在）", "error");
+      return;
+    }
+    state.config.items = [];
+    state.config.byKey = {};
+    renderConfigForm();
+    setMessage(msg, "读取配置项失败：" + errorText(error), "error");
+    return;
+  }
+  applyConfigData(data);
+  renderConfigForm(drafts);
+  if (!quiet) {
+    const kept = Object.keys(configDrafts()).length;
+    setMessage(msg, kept
+      ? "已重新读取服务器上的配置；你有 " + kept + " 项改动还没保存，留在表单里没动。"
+      : "", kept ? "busy" : "");
+  }
+}
+
+function openConfigSaveConfirm() {
+  const c = state.config;
+  const names = c.items.filter((item) => c.dirty[item.key]).map((item) => item.description);
+  byId("config-save-list").textContent = "这次会保存 " + names.length + " 项：" + names.join("、");
+  openDialog(CONFIG_SAVE_DIALOG_ID);
+}
+
+function closeConfigSaveConfirm() {
+  closeDialog(CONFIG_SAVE_DIALOG_ID);
+}
+
+/**
+ * 🔴 **保存配置的唯一调用点**，只挂在确认对话框里的按钮上（理由同迁移）。
+ *
+ * 服务端拒收时（类型不对、上下限写反、端口写错）改动留在表单里，原因显示在提示行。
+ * 保存成功后插件会重载：那段时间接口会断开，所以隔一会儿读一次，直到实例编号变了
+ * （见 waitConfigReload）。
+ */
+async function runConfigSaveConfirm() {
+  closeConfigSaveConfirm();
+  const c = state.config;
+  const msg = byId("config-msg");
+  const buttons = [byId("config-save"), byId("config-revert"), byId("config-save-confirm")];
+  const values = {};
+  for (const item of c.items) {
+    if (c.dirty[item.key]) {
+      values[item.key] = configRead(item, item.field);
+    }
+  }
+  setBusy(buttons, true);
+  setMessage(msg, "保存中…", "busy");
+  try {
+    const result = await bridge.apiPost("config/save", { values: values });
+    const count = Object.keys(values).length;
+    if (result && result.reload === "scheduled") {
+      toast("已保存 " + count + " 项配置，等插件重载…");
+      await waitConfigReload(result.instance || c.instance);
+    } else {
+      // 没有改动，或这版 AstrBot 不支持插件自己重载：服务端的 message 说清了下一步。
+      const unsupported = !!(result && result.reload === "unsupported");
+      setMessage(msg, (result && result.message) || "已保存", unsupported ? "warn" : "busy");
+      await loadConfig(true);
+    }
+  } catch (error) {
+    setMessage(msg, saveErrorText(error), "error");
+    toast("配置没有保存", "error", 5000);
+  } finally {
+    setBusy(buttons, false);
+    // setBusy 把按钮一律放开：保存与撤销此刻能不能点，要按「有没有没保存的改动」重新算
+    syncConfig();
+  }
+}
+
+/** 等插件按新配置重载：反复读配置，实例编号变了才算完；超时就如实说，不假装成功。 */
+async function waitConfigReload(savedInstance) {
+  const c = state.config;
+  const msg = byId("config-msg");
+  c.polling = true;
+  syncConfig();
+  setMessage(msg, "已保存，插件重载中…", "busy");
+  let reloaded = false;
+  for (let attempt = 0; attempt < CONFIG_POLL_TRIES; attempt += 1) {
+    await new Promise((resolve) => {
+      window.setTimeout(resolve, attempt ? CONFIG_POLL_STEP_MS : CONFIG_POLL_FIRST_MS);
+    });
+    try {
+      const data = await bridge.apiGet("config");
+      if (data && data.instance && data.instance !== savedInstance) {
+        applyConfigData(data);
+        reloaded = true;
+        break;
+      }
+    } catch (error) {
+      // 插件正在重载，这一下读不到是正常的：接着等。
+    }
+  }
+  c.polling = false;
+  renderConfigForm();
+  if (reloaded) {
+    setMessage(msg, "已生效：插件已按新配置重载", "ok");
+    toast("配置已生效");
+    await loadDiagnostics();
+  } else {
+    const seconds = Math.round(
+      (CONFIG_POLL_FIRST_MS + CONFIG_POLL_STEP_MS * (CONFIG_POLL_TRIES - 1)) / 1000,
+    );
+    setMessage(msg, "已保存，但 " + seconds + " 秒内没等到插件重载完成。配置文件已经写入："
+      + "请到 AstrBot 的插件页看一眼 NetherLink 的状态与日志。", "warn");
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -860,11 +1245,11 @@ async function loadAudit(quiet) {
   renderAudit();
   renderStats();
   if (!quiet) {
-    // 只说两件确知的事：实际回来几条、请求的 limit 是多少；服务端会按自己的上限夹取。
+    // 只说两件确知的事：实际回来几条指令、请求的 limit 是多少；服务端会按自己的上限夹取。
     setMessage(
       msg,
       rows.length
-        ? "显示最近 " + rows.length + " 条（本次请求 limit=" + limit +
+        ? "显示最近 " + rows.length + " 条指令（一条指令一行；本次请求 limit=" + limit +
           "，服务端会按自己的上限夹取，实际可能更少）。"
         : "",
       "ok",
@@ -886,13 +1271,16 @@ function renderAudit() {
   tbody.replaceChildren();
   for (const row of rows) {
     const tr = document.createElement("tr");
-    // 时间戳压短成 MM-DD HH:MM:SS，完整值留在 title 里。
+    // 时间戳压短成 MM-DD HH:MM:SS，完整值留在 title 里。合并行的时间是结局那一条的
+    // （服务端 panel.merge_audit），发出时间 start_ts 只在悬停里看。
     const ts = cell(shortTime(row.ts), "mono");
-    if (row.ts) {
-      ts.title = row.ts;
-    }
+    ts.title = row.start_ts
+      ? "发出 " + row.start_ts + " → 结束 " + (row.ts || "—")
+      : (row.ts || "");
     tr.appendChild(ts);
-    tr.appendChild(cell(row.event || "—", "mono " + auditEventClass(row.event)));
+    // 只有发出、没有结局的（中途崩溃 / 重启）：说清楚，别让人以为还在跑。
+    tr.appendChild(cell(row.event === "request" ? "已发出·无结果" : (row.event || "—"),
+      "mono " + auditEventClass(row.event)));
     tr.appendChild(cell(row.initiator || "—", "mono"));
     tr.appendChild(cell(row.source || "—", "mono"));
     tr.appendChild(cell(row.server || "—", "mono"));
@@ -942,9 +1330,12 @@ function auditNumber(value) {
 
 /** 空列表时显示什么——两种原因两句话：配置里没有 ≠ 请求失败。 */
 const COMMANDS_EMPTY_CONFIG =
-  "没有可用的快捷指令（配置项 quick_commands 的格式是 名称|指令|服务器；缺少名称或指令的条目会被服务端跳过）。";
+  "还没有快捷指令。在下面填名字、内容、发往的服务器，点「添加」就能加一条。";
 const COMMANDS_EMPTY_UNREADABLE =
   "快捷指令列表没能读出来（原因见上面的红字）——这不是配置为空，先别去改 quick_commands。";
+/** 「服务器」那一格的说明；读到配置里的服务器名之后接在后面。 */
+const COMMANDS_SERVER_HINT =
+  "服务器填 AstrBot 配置里 ws_ports 冒号前面的显示名（或那台服的上报名）；留空时只有恰好一台服在线才会发送。";
 
 async function loadCommands() {
   const msg = byId("commands-msg");
@@ -955,16 +1346,24 @@ async function loadCommands() {
   try {
     payload = await bridge.apiGet("commands");
   } catch (error) {
+    // 🔴 读失败时把「已读到」清掉：整表保存会把现在列表里的东西原样写回配置，
+    //    列表都没读到还让添加，等于用一条新指令冲掉管理员原有的全部快捷指令。
+    state.commandsLoaded = false;
     state.commands = [];
     renderCommands(COMMANDS_EMPTY_UNREADABLE);
     setMessage(msg, "读取快捷指令失败：" + errorText(error), "error");
     return;
   }
+  state.commandsLoaded = true;
   state.commands = (payload && payload.commands) || [];
+  state.commandsLimit = (payload && payload.limit) || 0;
   // 安全说明必须显示：这些指令不经 AI、不扣好感度。原文只有后端一份，前端不自己编。
   const note = byId("commands-security-note");
   note.textContent = (payload && payload.security_note) || "";
   note.hidden = !(payload && payload.security_note);
+  const servers = (payload && payload.servers) || [];
+  byId("commands-server-hint").textContent = COMMANDS_SERVER_HINT
+    + (servers.length ? "现在配置里的服务器：" + servers.join("、") + "。" : "");
   renderCommands();
   setMessage(msg, state.commands.length ? "共 " + state.commands.length + " 条快捷指令。" : "", "ok");
 }
@@ -975,18 +1374,117 @@ function renderCommands(emptyText) {
   const rows = state.commands || [];
   if (!rows.length) {
     list.appendChild(el("p", "empty empty--block", emptyText || COMMANDS_EMPTY_CONFIG));
-    return;
   }
   for (const item of rows) {
-    list.appendChild(commandButton(item));
+    list.appendChild(commandRow(item));
+  }
+  syncCommandsAddButton();
+}
+
+/** 「添加」什么时候置灰：列表没读出来，或者已经到了服务端给的上限（服务端也会拒，这里先置灰免得白填）。 */
+function syncCommandsAddButton() {
+  const add = byId("commands-add");
+  const rows = state.commands || [];
+  const full = state.commandsLimit > 0 && rows.length >= state.commandsLimit;
+  add.disabled = !state.commandsLoaded || full;
+  add.title = full ? "快捷指令最多 " + state.commandsLimit + " 条，先删几条再加" : "";
+}
+
+/** 一行：左边的按钮点了执行，右边的「删除」点两下才真的删。 */
+function commandRow(item) {
+  const run = button(item.name, "btn cmd-btn", () => {
+    runQuickCommand(item, run);
+  }, item.server ? item.cmd + "（服务器 " + item.server + "）" : item.cmd);
+  const del = button("删除", "btn btn--danger cmd-del", () => {
+    deleteQuickCommand(item, del);
+  }, "删除这条快捷指令（点两下才会真的删）");
+  const row = el("div", "cmd-row");
+  row.appendChild(run);
+  row.appendChild(del);
+  return row;
+}
+
+/** 配置项里的那一条 `{name, cmd, server}`——整表保存时送回去的形状。 */
+function quickCommandItem(row) {
+  return { name: row.name, cmd: row.cmd, server: row.server || "" };
+}
+
+/** 添加：三个格子 → 接在现有列表后面 → 整表保存。名字和内容必填，服务器可留空。 */
+async function addQuickCommand() {
+  const msg = byId("commands-msg");
+  const nameField = byId("commands-new-name");
+  const cmdField = byId("commands-new-cmd");
+  const serverField = byId("commands-new-server");
+  const name = nameField.value.trim();
+  const cmd = cmdField.value.trim();
+  const server = serverField.value.trim();
+  if (!state.commandsLoaded) {
+    setMessage(msg, "列表还没读出来，先点「重新读取」。", "error");
+    return;
+  }
+  if (!name || !cmd) {
+    setMessage(msg, "名字和内容都要填（服务器可以留空）。", "error");
+    return;
+  }
+  const items = (state.commands || []).map(quickCommandItem);
+  items.push({ name: name, cmd: cmd, server: server });
+  const ok = await saveQuickCommands(items, "已添加「" + name + "」");
+  if (ok) {
+    nameField.value = "";
+    cmdField.value = "";
+    serverField.value = "";
   }
 }
 
-function commandButton(item) {
-  const node = button(item.name, "btn cmd-btn", () => {
-    runQuickCommand(item, node);
-  }, item.server ? item.cmd + "（服务器 " + item.server + "）" : item.cmd);
-  return node;
+/**
+ * 删除：第一下只是「上膛」（按钮变成「再点一次删除」，4 秒后自动退回），第二下才真的删。
+ * 不走对话框：这是轻量操作，两下点击既够防手滑，也不必再接一套 <dialog> 的确认接线。
+ * 用 setAttribute 而不是 dataset：两处等价，前者不依赖宿主环境对 dataset 的支持。
+ */
+async function deleteQuickCommand(item, node) {
+  if (node.getAttribute("data-armed") !== "1") {
+    node.setAttribute("data-armed", "1");
+    node.textContent = "再点一次删除";
+    setTimeout(() => { disarmDelete(node); }, 4000);
+    return;
+  }
+  disarmDelete(node);
+  const items = (state.commands || []).filter((row) => row.index !== item.index).map(quickCommandItem);
+  await saveQuickCommands(items, "已删除「" + item.name + "」");
+}
+
+function disarmDelete(node) {
+  node.removeAttribute("data-armed");
+  node.textContent = "删除";
+}
+
+/**
+ * 整表保存：把面板上现在的全部快捷指令送给 `commands/save`，以服务端解析后的列表为准重新渲染。
+ * 服务端每次请求都现读配置，保存完立刻生效，不用重载插件。
+ */
+async function saveQuickCommands(items, doneText) {
+  const msg = byId("commands-msg");
+  const add = byId("commands-add");
+  const buttons = [add].concat(byId("commands-list").querySelectorAll("button"));
+  setBusy(buttons, true);
+  setMessage(msg, "保存中…", "busy");
+  try {
+    const result = await bridge.apiPost("commands/save", { items: items });
+    state.commands = (result && result.commands) || [];
+    state.commandsLoaded = true;
+    renderCommands();
+    // 按钮变了：上一张结果卡说的可能是一条已经删掉的指令
+    clearCommandResult();
+    setMessage(msg, doneText + "，现在共 " + state.commands.length + " 条。", "ok");
+    return true;
+  } catch (error) {
+    // 服务端的报错已经带了「没有保存：」，不再叠一句
+    setMessage(msg, saveErrorText(error), "error");
+    return false;
+  } finally {
+    setBusy(buttons, false);
+    syncCommandsAddButton();
+  }
 }
 
 /**
@@ -1159,7 +1657,7 @@ function renderActions(rows) {
 }
 
 /* ------------------------------------------------------------------ */
-/* 文案（提示词与消息模板）                                            */
+/* 消息模板（提示词与文案）                                            */
 /* ------------------------------------------------------------------ */
 
 const PROMPTS_INTRO = "提示词与消息模板都在这里改，保存后下一轮对话即生效；系统提示词不受影响。物品价目表在「价目表」分组里。";
@@ -1189,7 +1687,7 @@ async function loadPrompts() {
     state.prompts.items = [];
     state.prompts.byId = {};
     renderPrompts();
-    setMessage(msg, "读取文案失败：" + errorText(error), "error");
+    setMessage(msg, "读取消息模板失败：" + errorText(error), "error");
     return;
   }
   applyPromptItems((data && data.items) || [], (data && data.groups) || []);
@@ -1222,11 +1720,11 @@ function renderPrompts() {
   list.replaceChildren();
   const items = visiblePromptItems();
   if (!state.prompts.items.length) {
-    list.appendChild(el("p", "empty empty--block", "没能读到文案（原因见上面的红字）。"));
+    list.appendChild(el("p", "empty empty--block", "没能读到消息模板（原因见上面的红字）。"));
     return;
   }
   if (!items.length) {
-    list.appendChild(el("p", "empty empty--block", "没有匹配这条搜索词的文案。"));
+    list.appendChild(el("p", "empty empty--block", "没有匹配这条搜索词的条目。"));
     return;
   }
   for (const item of items) {
@@ -1382,7 +1880,7 @@ async function savePrompt(item, buttons, msg) {
     toast(line);
     renderPrompts();
   } catch (error) {
-    setMessage(msg, "没有保存：" + errorText(error), "error");
+    setMessage(msg, saveErrorText(error), "error");
     toast("没有保存：" + item.title, "error", 5000);
   } finally {
     setBusy(buttons, false);
@@ -1406,16 +1904,265 @@ async function resetPrompt(item, buttons) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* 预览：带颜色的部分按游戏里的效果显示                                  */
+/* ------------------------------------------------------------------ */
+
+/** Minecraft 的 16 个颜色名 → 色值（与游戏里一致）。 */
+const MC_COLORS = {
+  black: "#000000", dark_blue: "#0000aa", dark_green: "#00aa00", dark_aqua: "#00aaaa",
+  dark_red: "#aa0000", dark_purple: "#aa00aa", gold: "#ffaa00", gray: "#aaaaaa",
+  dark_gray: "#555555", blue: "#5555ff", green: "#55ff55", aqua: "#55ffff",
+  red: "#ff5555", light_purple: "#ff55ff", yellow: "#ffff55", white: "#ffffff",
+};
+/** § 码 → 颜色名（大小写都算）。 */
+const MC_SECTION_COLORS = {
+  0: "black", 1: "dark_blue", 2: "dark_green", 3: "dark_aqua", 4: "dark_red", 5: "dark_purple",
+  6: "gold", 7: "gray", 8: "dark_gray", 9: "blue", a: "green", b: "aqua", c: "red",
+  d: "light_purple", e: "yellow", f: "white",
+};
+/** § 码 → 样式（类名是 mc- 加上这个名字）。 */
+const MC_SECTION_STYLES = { k: "obfuscated", l: "bold", m: "strike", n: "underline", o: "italic" };
+/** tellraw 组件上的事件 → 标签里怎么说。认不出的动作原样显示动作名。 */
+const MC_EVENT_LABELS = {
+  click: {
+    copy_to_clipboard: "复制到剪贴板", run_command: "执行指令", suggest_command: "填进输入框",
+    open_url: "打开链接", change_page: "翻页",
+  },
+  hover: { show_text: "悬停显示文字", show_item: "悬停显示物品", show_entity: "悬停显示实体" },
+};
+
+/**
+ * 把一段带 Minecraft § 码的文本拆成 [{text, color, styles}]（纯函数，不碰 DOM）。
+ *
+ * 规矩与游戏里一致：§0–9、§a–f 换颜色并把加粗 / 斜体这些样式清掉；§k–§o 加样式；§r 全部清掉；
+ * §x§R§R§G§G§B§B 是 RGB 色。认不出的 §（比如 §z、或孤零零一个 § 结尾）原样留在正文里，
+ * 不吞字——游戏里它就是一个普通字符。
+ */
+function parseSection(text) {
+  const runs = [];
+  let color = "";
+  let styles = [];
+  let buf = "";
+  const flush = () => {
+    if (buf) {
+      runs.push({ text: buf, color: color, styles: styles });
+      buf = "";
+      styles = styles.slice();
+    }
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] !== "§" || i + 1 >= text.length) {
+      buf += text[i];
+      continue;
+    }
+    const code = text[i + 1].toLowerCase();
+    if (code === "x") {
+      // §x§R§R§G§G§B§B：六个「§ + 十六进制位」，从 §x 后面那一位开始读
+      let hex = "";
+      let j = i + 2;
+      for (let k = 0; k < 6; k += 1) {
+        if (j + 1 < text.length && text[j] === "§" && /[0-9a-f]/i.test(text[j + 1])) {
+          hex += text[j + 1].toLowerCase();
+          j += 2;
+        } else {
+          hex = "";
+          break;
+        }
+      }
+      if (hex) {
+        flush();
+        color = "#" + hex;
+        styles = [];
+        i = j - 1;
+        continue;
+      }
+    } else if (MC_SECTION_COLORS[code]) {
+      flush();
+      color = MC_SECTION_COLORS[code];
+      styles = [];
+      i += 1;
+      continue;
+    } else if (MC_SECTION_STYLES[code]) {
+      flush();
+      styles.push(MC_SECTION_STYLES[code]);
+      i += 1;
+      continue;
+    } else if (code === "r") {
+      flush();
+      color = "";
+      styles = [];
+      i += 1;
+      continue;
+    }
+    buf += "§";
+  }
+  flush();
+  return runs;
+}
+
+/** tellraw 的 JSON 数组才按组件显示：以 [ 开头、能解析、而且是数组；否则返回 null（当普通文本）。 */
+function parseTellraw(text) {
+  const s = String(text || "").trim();
+  if (!s.startsWith("[")) {
+    return null;
+  }
+  let doc;
+  try {
+    doc = JSON.parse(s);
+  } catch (error) {
+    return null;
+  }
+  return Array.isArray(doc) ? doc : null;
+}
+
+/** 组件里的 color：16 个颜色名或 #RRGGBB 才认，别的一律当没写（不把随手的字符串塞进 style）。 */
+function mcColor(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  const lower = raw.toLowerCase();
+  // hasOwnProperty：表是普通对象，"constructor" 这种值不能顺着原型链摸到函数上去
+  if (Object.prototype.hasOwnProperty.call(MC_COLORS, lower)) {
+    return lower;
+  }
+  return /^#[0-9a-f]{6}$/.test(lower) ? lower : "";
+}
+
+/** 一段文字做成 span：颜色与样式只从上面几张表里来，正文一律 textContent。 */
+function mcSpan(text, color, styles) {
+  const node = document.createElement("span");
+  if (color) {
+    if (color.startsWith("#")) {
+      node.style.color = color;
+    } else {
+      node.classList.add("mc-" + color);
+    }
+  }
+  for (const style of styles || []) {
+    node.classList.add("mc-" + style);
+  }
+  node.textContent = text;
+  return node;
+}
+
+function mcEventTag(kind, event) {
+  const table = MC_EVENT_LABELS[kind] || {};
+  const action = (event && event.action) || "";
+  const label = Object.prototype.hasOwnProperty.call(table, action) ? table[action] : action;
+  let detail = "";
+  if (!event) {
+    return null;
+  }
+  if (kind === "click") {
+    if (typeof event.value === "string") {
+      detail = "「" + event.value + "」";
+    } else if (typeof event.url === "string") {
+      detail = "「" + event.url + "」";
+    }
+  } else if (action === "show_text" && typeof event.value === "string") {
+    detail = "「" + event.value + "」";
+  }
+  return el("span", "mc-ev", (kind === "click" ? "点击：" : "悬停：") + label + detail);
+}
+
+/** 一批 tellraw 组件 → 节点：每个组件一个 span（extra 里的接在它里面，继承颜色），事件与说明跟在后面。 */
+function tellrawNodes(list) {
+  const out = [];
+  for (const node of list || []) {
+    if (typeof node === "string") {
+      out.push(mcSpan(node, "", []));
+      continue;
+    }
+    if (!node || typeof node !== "object") {
+      continue;
+    }
+    const styles = [];
+    for (const [key, name] of [["bold", "bold"], ["italic", "italic"], ["underlined", "underline"],
+      ["strikethrough", "strike"], ["obfuscated", "obfuscated"]]) {
+      if (node[key]) {
+        styles.push(name);
+      }
+    }
+    const span = mcSpan(node.text === undefined ? "" : String(node.text), mcColor(node.color), styles);
+    for (const child of tellrawNodes(node.extra)) {
+      span.appendChild(child);
+    }
+    out.push(span);
+    for (const [kind, key] of [["click", "click_event"], ["hover", "hover_event"]]) {
+      if (node[key]) {
+        out.push(mcEventTag(kind, node[key]));
+      }
+    }
+    // 只给游戏内私聊看的句子：踢出界面是纯文本，不显示它
+    if (node._tellraw_only) {
+      out.push(el("span", "mc-note", "（仅游戏内显示，踢出界面没有这句）"));
+    }
+  }
+  return out;
+}
+
+/** 被踢出时看到的纯文本：与插件 nl_prompt._bind_hint_plain_text 同一条规矩（只拼顶层 text，跳过 _tellraw_only）。 */
+function tellrawPlainText(list) {
+  let out = "";
+  for (const node of list || []) {
+    if (!node || typeof node !== "object" || node._tellraw_only) {
+      continue;
+    }
+    if (typeof node.text === "string") {
+      out += node.text;
+    }
+  }
+  return out;
+}
+
+/**
+ * 预览文本 → {styled, nodes}。styled 为假表示没有颜色可显示（或认不出），调用方照旧显示纯文本。
+ */
+function buildPreview(text) {
+  const doc = parseTellraw(text);
+  if (doc) {
+    return {
+      styled: true,
+      nodes: [el("span", "mc-cap", "游戏内（tellraw）看到的：")].concat(
+        tellrawNodes(doc),
+        [el("span", "", "\n"), el("span", "mc-cap", "被踢出时看到的（纯文本）："), mcSpan(tellrawPlainText(doc), "", [])],
+      ),
+    };
+  }
+  const runs = parseSection(String(text || ""));
+  if (!runs.some((run) => run.color || run.styles.length)) {
+    return { styled: false, nodes: [] };
+  }
+  return { styled: true, nodes: runs.map((run) => mcSpan(run.text, run.color, run.styles)) };
+}
+
 async function previewPrompt(item) {
   const draft = state.prompts.drafts[item.id];
   const body = draft === undefined ? { id: item.id } : { id: item.id, text: draft };
   const out = byId("prompt-preview-body");
+  const hint = byId("prompt-preview-hint");
+  const rawBox = byId("prompt-preview-raw-box");
   byId("prompt-preview-title").textContent = "预览 · " + item.title;
   out.textContent = "渲染中…";
+  out.classList.remove("preview--game");
+  hint.hidden = true;
+  rawBox.hidden = true;
   openDialog("prompt-preview-dialog");
   try {
     const result = await bridge.apiPost("prompts/preview", body);
-    out.textContent = (result && result.text) || "（空）";
+    const text = (result && result.text) || "（空）";
+    const built = buildPreview(text);
+    if (built.styled) {
+      // 带颜色的放在深色底上看：游戏里聊天的底就是深色的，白字、暗色字都按实际效果看
+      out.replaceChildren(...built.nodes);
+      byId("prompt-preview-raw").textContent = text;
+    } else {
+      out.textContent = text;
+    }
+    out.classList.toggle("preview--game", built.styled);
+    hint.hidden = !built.styled;
+    rawBox.hidden = !built.styled;
   } catch (error) {
     out.textContent = "预览失败：" + errorText(error);
   }
@@ -1443,7 +2190,7 @@ async function runPromptsResetConfirm() {
     applyPromptItems((result && result.items) || [], []);
     state.prompts.drafts = {};
     setMessage(msg, (result && result.message) || "已全部恢复默认", "ok");
-    toast("文案已全部恢复默认");
+    toast("消息模板已全部恢复默认");
     renderPrompts();
   } catch (error) {
     setMessage(msg, "恢复失败：" + errorText(error), "error");
@@ -1481,7 +2228,7 @@ function bindSearch(queryId, stateKey, load) {
 }
 
 /**
- * 三个二次确认的接线——「确认不可绕过」的全部落点：
+ * 四个二次确认的接线——「确认不可绕过」的全部落点：
  *   触发器只开对话框；下发请求的函数只被对话框里的确认按钮引用。
  */
 function bindConfirmControls() {
@@ -1492,6 +2239,10 @@ function bindConfirmControls() {
   byId("prompts-reset-all").addEventListener("click", openPromptsResetConfirm);
   byId("prompts-reset-cancel").addEventListener("click", closePromptsResetConfirm);
   byId("prompts-reset-confirm").addEventListener("click", runPromptsResetConfirm);
+
+  byId("config-save").addEventListener("click", openConfigSaveConfirm);
+  byId("config-save-cancel").addEventListener("click", closeConfigSaveConfirm);
+  byId("config-save-confirm").addEventListener("click", runConfigSaveConfirm);
 }
 
 function bindEvents() {
@@ -1560,6 +2311,18 @@ function bindEvents() {
 
   byId("actions-reload").addEventListener("click", loadActions);
 
+  byId("config-reload").addEventListener("click", () => {
+    if (!state.config.polling) {
+      loadConfig(false, true);   // 改过还没保存的项留着
+    }
+  });
+  byId("config-revert").addEventListener("click", () => {
+    for (const item of state.config.items) {
+      configWrite(item, item.field, item.value);
+    }
+    syncConfig();
+  });
+
   byId("prompts-query").addEventListener("input", () => {
     state.prompts.query = byId("prompts-query").value;
     renderPrompts();
@@ -1568,6 +2331,16 @@ function bindEvents() {
   byId("prompt-preview-close").addEventListener("click", () => {
     closeDialog("prompt-preview-dialog");
   });
+
+  byId("commands-reload").addEventListener("click", loadCommands);
+  byId("commands-add").addEventListener("click", addQuickCommand);
+  for (const id of ["commands-new-name", "commands-new-cmd", "commands-new-server"]) {
+    byId(id).addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        addQuickCommand();
+      }
+    });
+  }
 
   bindConfirmControls();
 }
@@ -1578,6 +2351,7 @@ async function refreshAll() {
     loadKarma(),
     loadBindings(),
     loadDiagnostics(),
+    loadConfig(true, true),
     loadPlayers(),
     loadAudit(),
     loadCommands(),

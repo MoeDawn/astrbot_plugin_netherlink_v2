@@ -70,6 +70,8 @@ class KarmaService:
         self.lock = asyncio.Lock()
         self.store = _KarmaView(self)
         self.degraded = False
+        # 记录变了之后的异步通知 `(键, 新值)`；插件用它把好感推给 MC 端。None = 不通知
+        self.on_change = None
 
         # 只读配置项（`karma_records` 是唯一权威来源）；读不出来进入降级态。
         try:
@@ -126,11 +128,25 @@ class KarmaService:
             return self.karma_initial
 
     async def add(self, key: str, delta: int, origin: str = "") -> tuple:
-        """增减好感；内存立刻生效，落盘合并调度。"""
+        """增减好感；内存立刻生效，落盘合并调度。数值变了才通知 `on_change`（在锁外）。"""
+        old, new, moved = await self._add(key, delta, origin)
+        if moved:
+            await self._notify(key, new)
+        return old, new
+
+    async def _notify(self, key: str, new: int) -> None:
+        if self.on_change is None:
+            return
+        try:
+            await self.on_change(key, new)
+        except Exception as e:
+            logger.warning(f"NetherLink: 好感变化通知失败（忽略）: {e}")
+
+    async def _add(self, key: str, delta: int, origin: str) -> tuple:
         async with self.lock:
             old = self.get(key)
             if not delta:
-                return old, old
+                return old, old, False
             new = clamp_value(old + int(delta), self.karma_min, self.karma_max)
             self._records[key] = new
             self._records, dropped = evict_oldest(
@@ -147,7 +163,7 @@ class KarmaService:
                     f"NetherLink: [{origin}] {key} 好感 {old} → {new}"
                     f"（{int(delta):+d}，范围 {self.karma_min}~{self.karma_max}）"
                 )
-            return old, new
+            return old, new, old != new
 
     def _schedule_persist(self) -> None:
         """内存快照 + 延迟写 karma.json + 延迟 save_config。"""
@@ -199,7 +215,13 @@ class KarmaService:
             return False
 
     async def delete(self, key: str) -> tuple:
-        """删除一个好感键。降级态拒绝；返回 (结果, 旧值)。"""
+        """删除一个好感键。降级态拒绝；返回 (结果, 旧值)。删掉了就通知 `on_change`。"""
+        result, old = await self._delete(key)
+        if result == "deleted":
+            await self._notify(key, self.get(key))
+        return result, old
+
+    async def _delete(self, key: str) -> tuple:
         async with self.lock:
             if self.degraded:
                 logger.error(

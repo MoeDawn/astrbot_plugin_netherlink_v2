@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""定价：价目表、组件加价、效果、传送、送礼。
+"""定价：价目表、组件加价、效果、传送。
 
 **AI 不出任何价格。** 它只填物品、数量、等级、组件；价格全部在这里按表算出来。
 纯函数，不 import astrbot、不碰网络，可以脱离框架单测。
+（例外只有送礼：那是 AI 对一份心意的评价，不是价格，好感变化量由它填。）
 
-价目表（文案页 `item_price_table`，每行 `物品ID=单价`）：
+价目表（消息模板页 `item_price_table`，每行 `物品ID=单价`）：
   · `#` 之后是注释，空行忽略
   · 带 `*` 的键是通配符，按物品 ID 的路径部分匹配（`*oak*`、`*_wool`）
   · 精确条目优先；通配符里取最长的那条；`*` 是其余物品的默认价，必须有一行
@@ -51,8 +52,7 @@ EFFECT_INFINITE_RESISTANCE_PER_LEVEL = 20
 TELEPORT_BLOCKS_PER_PRICE = 1000   # 每 1000 格 1 好感，向上取整，至少 1
 CROSS_DIM_PRICE = 10               # 跨维度加 10
 
-# 送礼
-GIFT_KARMA = 1                     # 收下礼物后玩家的好感变化
+# 送礼没有常量：好感变化多少由 AI 判断后填（`mc_gift.delta`），这里不定价。
 
 # 原版附魔的等级上限（用来算「超出原版上限多少级」）。认不出的附魔不记超标。
 ENCHANT_MAX = {
@@ -85,7 +85,7 @@ def normalize_item_key(key: str) -> str:
 
 
 def parse_price_table(text) -> "PriceTable":
-    """把文案页的价目表文本解析成查找表。坏行、缺默认价都抛 `PriceError`。"""
+    """把消息模板页的价目表文本解析成查找表。坏行、缺默认价都抛 `PriceError`。"""
     exact: dict = {}
     patterns: list = []
     for n, raw in enumerate(str(text or "").replace("\r\n", "\n").split("\n"), 1):
@@ -169,6 +169,27 @@ def components_price(ir) -> int:
     return price
 
 
+def enchant_price(add: dict, before: dict = None) -> int:
+    """给一件**已有**的东西加减附魔的加价。
+
+    只算**新增的等级**：同名覆盖取差（锋利 III 升 V 收 2 级；降到 III 不收也不倒找钱），删除免费。
+    超过原版上限的部分照旧另算。`add`、`before` 的键是附魔 id（带不带 minecraft: 都行）。
+    """
+    had = {}
+    for eid, level in (before or {}).items():
+        had[str(eid).rsplit(":", 1)[-1]] = int(level)
+    levels = over = 0
+    for ench, level in (add or {}).items():
+        lv = int(level)
+        key = str(ench).rsplit(":", 1)[-1]
+        levels += max(0, lv - had.get(key, 0))
+        over += max(0, lv - ENCHANT_MAX.get(key, lv))
+    price = ENCHANT_PER_LEVEL * levels
+    if over:
+        price += OVER_LIMIT_BASE + OVER_LIMIT_PER_LEVEL * over
+    return price
+
+
 def item_price(table: PriceTable, item_id: str, count=1, components=None) -> int:
     """一件（组）物品的价钱：单价 × 数量 + 组件加价。"""
     return table.unit_price(item_id) * int(count or 1) + components_price(components)
@@ -181,7 +202,10 @@ def trade_cost(table: PriceTable, give: list, modify: list, take: list) -> int:
     """
     gross = sum(item_price(table, it["id"], it["count"], it.get("components_ir"))
                 for it in give or ())
-    gross += sum(components_price(it.get("components_ir")) for it in modify or ())
+    # 改的东西：组件按写的算；附魔只算新增的等级（试造回执里有原有的等级）
+    gross += sum(components_price(it.get("components_ir"))
+                 + enchant_price(it.get("enchant_add"), it.get("before"))
+                 for it in modify or ())
     offset = sum(table.unit_price(it["id"]) * int(it["count"]) for it in take or ())
     return max(0, gross - offset)
 

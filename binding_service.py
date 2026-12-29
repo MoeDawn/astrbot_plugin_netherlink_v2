@@ -71,6 +71,7 @@ class BindingService:
             self.persist.write_json(
                 "bindings", self.path, dict(self.table), delay=0.0
             )
+            self._push_karma(old_table)
             return True
         except Exception as e:
             self.table = old_table
@@ -78,6 +79,19 @@ class BindingService:
                 f"NetherLink: 绑定表落盘失败（已回滚内存，两边保持一致）: {e}"
             )
             return False
+
+    def _push_karma(self, old_table: dict) -> None:
+        """绑定一变，游戏名对应的好感就换了身份（`mc:` ↔ `qq:`）：把受影响的玩家重推给 MC 端。"""
+        sync = getattr(self.plugin, "karma_sync", None)
+        if sync is None:
+            return
+        old = old_table if isinstance(old_table, dict) else {}
+        try:
+            for name in set(old) | set(self.table):
+                if bindings.lookup(old, name) != bindings.lookup(self.table, name):
+                    asyncio.create_task(sync.push_player(name))
+        except Exception as e:
+            logger.warning(f"NetherLink: 绑定变化后的好感同步没排上（忽略）: {e}")
 
     # ------------------------------------------------------------------
     def gate_applies_to(self, server_id: str) -> bool:
@@ -189,6 +203,10 @@ class BindingService:
             datetime.now().isoformat(timespec="seconds"),
         )
         self._schedule_save()
+        # 绑定后这个游戏名的好感换成 QQ 那一份：让 MC 端菜单马上显示新的数
+        sync = getattr(self.plugin, "karma_sync", None)
+        if sync is not None:
+            await sync.push_player(player)
 
         await self.plugin.transport.broadcast_to_game(
             self.plugin.transport.fmt(

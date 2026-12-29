@@ -1,6 +1,6 @@
 name: astrbot_plugin_netherlink_v2
 author: MoeDawn
-version: 0.0.1
+version: 0.0.2
 desc: Minecraft 服务器与 QQ 群双向消息互通,可配置自然语言执行 MC 指令与游戏内机器人对话
 display_name: NetherLink 群服互通 V2
 main: main.py
@@ -30,6 +30,6 @@ links:
 views:
   - name: admin
     target: plugin_page
-    title: 管理面板
-    description: 查看 MC 连接、在线玩家、好感度、绑定与审计，管理提示词与消息模板
+    title: netherlink
+    description: 查看 MC 连接、在线玩家、好感度、账号绑定与指令审计；配置项、提示词与消息模板都在这里改
     icon: views/admin/icon.svg
