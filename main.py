@@ -47,6 +47,7 @@ try:
     from . import audit
     from . import binding_flow
     from . import bindings
+    from . import data_dir
     from . import defaults
     from . import handoff
     from . import item_components  # noqa: F401
@@ -88,6 +89,7 @@ except ImportError:  # 插件以顶层模块方式加载时
     import audit
     import binding_flow
     import bindings
+    import data_dir
     import defaults
     import handoff
     import item_components  # noqa: F401
@@ -144,6 +146,9 @@ class NetherLinkPlugin(Star):
         self.config = config
         self.settings = Settings(config)
         self.netherlink_version: str = _read_own_version()
+        # 数据目录换成 data/plugin_data/<插件名>/（v0.0.3）：旧目录的数据先迁过来。
+        # 🔴 必须在下面任何东西读写数据文件之前（交接条 / 文案 / 审计 / 绑定表构造时就读）
+        self._migrate_legacy_data()
 
         # ---- 其它模块经 plugin.* 读的那几项 ----
         self.ws_bindings = self.settings.ws_bindings
@@ -224,10 +229,11 @@ class NetherLinkPlugin(Star):
                 f"这个群的消息插件不会处理，玩家拿到的验证码无法兑换。"
                 f"进服门禁因此**不生效**（不会踢人也不会发码）。"
             )
-        if (s.enable_binding and s.binding_join_gate
+        if (s.enable_binding and s.binding_gate_ports
                 and not s.flag("enable_qq_to_mc", True)):
             logger.warning(
-                "NetherLink: enable_binding 开着、但 enable_qq_to_mc 关着——"
+                "NetherLink: enable_binding 开着、binding_gate_servers 里有要踢人的服务器、"
+                "但 enable_qq_to_mc 关着——"
                 "强制绑定会把未绑定玩家踢出、让他去群里发验证码，"
                 "而群里的码**永远不会被处理**。"
             )
@@ -244,10 +250,30 @@ class NetherLinkPlugin(Star):
         except Exception as e:
             logger.warning(f"NetherLink: 迁移探测失败（忽略）: {e}")
 
-    def _warn_legacy_action_dir(self) -> None:
-        """旧版的动作目录（YAML）已不再读取：文件在就提示一次，不删用户的文件。"""
+    def _migrate_legacy_data(self) -> None:
+        """旧目录 data/plugin_data/netherlink/ → 新目录 data/plugin_data/<插件名>/，只做一次（见 data_dir.py）。
+
+        复制不是移动：旧目录原样留着。失败只记一行，不影响启动。
+        """
         try:
-            legacy = self.settings.karma_dir / "actions.yaml"
+            moved = data_dir.migrate_legacy_data(self.settings.karma_dir, self.settings.legacy_data_dir)
+        except Exception as e:
+            logger.warning(f"NetherLink: 迁移旧数据目录失败（忽略）: {e}")
+            return
+        if moved:
+            logger.info(
+                f"NetherLink: 数据目录改为 {self.settings.karma_dir}，已从旧目录 "
+                f"{self.settings.legacy_data_dir} 复制：{', '.join(moved)}"
+                f"（旧目录原样保留，确认无误后可以手动删掉）"
+            )
+
+    def _warn_legacy_action_dir(self) -> None:
+        """旧版的动作目录（YAML）已不再读取：文件在就提示一次，不删用户的文件。
+
+        它只可能出现在旧目录——不在迁移的五个文件之列，新目录里不会有。
+        """
+        try:
+            legacy = self.settings.legacy_data_dir / "actions.yaml"
             if legacy.is_file():
                 logger.info(
                     f"NetherLink: 动作已改为内置工具，{legacy} 不再生效，可以手动删除"
@@ -422,6 +448,18 @@ class NetherLinkPlugin(Star):
             return str(event.get_platform_id() or "") in self._inject_platform_ids()
         except Exception:
             return False
+
+    def port_of_server(self, server_id):
+        """上报名 → 它连着的端口（ws_server 握手时记在 `_port_owner`）；没连着 → None。
+
+        进服门禁靠它把上报名换成端口：「踢出未绑定玩家的服务器」名单认的是端口 / 显示名。
+        同一个上报名占着几个端口时任取一个（那是 MC 端配重了，握手那边已经报过端口占用）。
+        """
+        server_id = str(server_id or "")
+        for port, owner in (self._port_owner or {}).items():
+            if owner == server_id:
+                return port
+        return None
 
     def _list_qq_platform_ids(self) -> list:
         ids = []

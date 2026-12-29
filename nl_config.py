@@ -168,6 +168,43 @@ def _parse_ws_ports(raw) -> list:
     return out
 
 
+def _parse_gate_servers(raw, ws_bindings) -> tuple:
+    """「踢出未绑定玩家的服务器」名单 → (要踢人的端口集合, 认不出的条目)（2026-12-29，第十九轮）。
+
+    每一条可以是：
+    * **端口**（纯数字，如 `9001`）：得在 ws_ports 里，否则算认不出；
+    * **显示名**（如 `生存服`）：ws_ports 里所有叫这个名的端口都算上（重名少见，但没道理只认第一台）；
+    * 别的一律算认不出——不猜、不模糊匹配（`生存` 配不上 `生存服`），启动日志会列出可填的。
+
+    ⚠️ 纯数字一律按端口算：显示名是纯数字的服务器只能按端口填。
+    ⚠️ 没配显示名的服务器（`"8765"`）也只能按端口填。
+    ⚠️ 身份仍是上报名 server-name；这里认的是**端口**——进服门禁那一步拿上报名反查端口
+    （`main.port_of_server`），再问「这个端口在不在名单里」。
+    """
+    ws_bindings = list(ws_bindings or [])
+    ports_by_name: dict = {}
+    for label, port in ws_bindings:
+        label = str(label or "").strip()
+        if label:
+            ports_by_name.setdefault(label, []).append(port)
+    known_ports = {port for _label, port in ws_bindings}
+    out: set = set()
+    unknown: list = []
+    for item in _as_str_list(raw):
+        if item.isdigit():
+            port = int(item)
+            if port in known_ports:
+                out.add(port)
+            else:
+                unknown.append(item)
+            continue
+        if item in ports_by_name:
+            out.update(ports_by_name[item])
+            continue
+        unknown.append(item)
+    return out, unknown
+
+
 # ---------------------------------------------------------------------------
 # 分组配置的读写（2026-12-26）
 #

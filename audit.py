@@ -25,14 +25,14 @@ AUDIT_MAX_ENTRIES = 1000
 
 
 def audit_path(data_dir: Path) -> Path:
-    """审计文件的位置：`<插件数据目录>/netherlink/audit.jsonl`。
+    """审计文件的位置：`<插件数据目录>/audit.jsonl`。
 
-    ⚠️ 与好感度文件（`netherlink/karma.json`）同目录，便于整体备份。
-    ⚠️ `data_dir` 是**插件数据根**（即 `get_astrbot_plugin_data_path()` 的返回值，
-       形如 `.../plugin_data`），**不是** `netherlink/` 那一层——本函数会自己
-       拼上 `netherlink/`。传错会得到 `plugin_data/netherlink/netherlink/audit.jsonl`。
+    ⚠️ 与好感度文件（`karma.json`）同目录，便于整体备份。
+    ⚠️ `data_dir` 是**插件自己的数据目录**（`settings.karma_dir`，即
+       `data/plugin_data/<插件名>/`，v0.0.3 起），**不是** `plugin_data/` 根——本函数只拼
+       文件名。传错会直接写进 `plugin_data/` 根下。
     """
-    return Path(data_dir) / "netherlink" / "audit.jsonl"
+    return Path(data_dir) / "audit.jsonl"
 
 
 def append_audit(path: Path, record: dict, limit: int = AUDIT_MAX_ENTRIES) -> None:

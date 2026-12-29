@@ -95,10 +95,11 @@ class BindingService:
 
     # ------------------------------------------------------------------
     def gate_applies_to(self, server_id: str) -> bool:
-        return self.settings.binding_gate_applies(server_id)
+        """这台服务器在不在「踢出未绑定玩家的服务器」名单里（名单认端口：上报名 → 端口 → 查集合）。"""
+        return self.settings.binding_gate_applies(self.plugin.port_of_server(server_id))
 
     async def gate_unbound_player(self, player: str, server_id: str) -> bool:
-        """未绑定玩家进服：发码 + 私聊提示，按开关决定踢不踢。"""
+        """未绑定玩家进服：发码 + 私聊提示；这台在「踢出未绑定玩家的服务器」名单里才踢。"""
         groups = self.groups()
         usable = [
             g for g in groups
@@ -147,8 +148,7 @@ class BindingService:
             f"服务器={values['server']} 玩家={player} "
             f"验证码={code} 有效期={values['ttl']}"
         )
-        if (not self.settings.binding_join_gate
-                or not self.gate_applies_to(server_id)):
+        if not self.gate_applies_to(server_id):
             return False
         await self.plugin.transport.send_to_mc(
             {"type": "command", "id": uuid.uuid4().hex,

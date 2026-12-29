@@ -591,10 +591,12 @@ class PanelApi:
             return self.error_response("好感迁移失败")
 
     async def api_diagnostics(self):
-        """GET 配置**解析之后**的四项：管理员名单 / 绑定群 / 端口绑定。
+        """GET 配置**解析之后**的四项：管理员名单 / 绑定群 / 端口绑定 / 踢人名单。
 
         这是启动日志里那条「配置解析结果」的可视化版本——排查「我配的东西到底
         生效没有」时，**先看这里**，再看 AI 收到的 system 消息。
+        `gate_servers` 是「踢出未绑定玩家的服务器」名单解析之后的样子：`ports` 是 `显示名(端口)`，
+        `unknown` 是认不出、没生效的条目。
         ⚠️ 给的是**解析结果**而不是原始配置项：中文分隔符、大小写、`list` 与
         `string` 两种形态这些坑，全都发生在解析这一步，看原始值看不出来。
         """
@@ -613,10 +615,16 @@ class PanelApi:
                         online.append(p)
             except Exception as e:
                 logger.warning(f"NetherLink: 面板取在线端口失败（忽略）: {e}")
+            settings = self.plugin.settings
             return self.json_response(panel.diagnostics_view(
                 self.plugin.admin_mc, self.plugin.admin_qq,
-                self.plugin.group_names, self.plugin.ws_bindings,
+                self.plugin.group_names, settings.ws_bindings,
                 online_ports=online,
+                # 「踢出未绑定玩家的服务器」名单：解析成 显示名(端口)；认不出的条目单列
+                gate_servers={
+                    "ports": settings.gate_server_labels(),
+                    "unknown": list(settings.binding_gate_unknown),
+                },
             ))
         except Exception as e:
             logger.error(f"NetherLink: 面板读取配置诊断失败: {e}")
@@ -626,6 +634,14 @@ class PanelApi:
 
     def _config_get(self, key: str, default=None):
         return config_get(self.plugin.config, key, default)
+
+    def _qq_bots(self) -> list:
+        """现在在线的 aiocqhttp 机器人名——与日志里「可用的 aiocqhttp 机器人有」同一个来源
+       （插件那边的 `_list_qq_platform_ids`，它自己兜异常）。面板「配置」页的下拉框用。"""
+        try:
+            return list(self.plugin._list_qq_platform_ids() or [])
+        except Exception:
+            return []
 
     def _reload_supported(self) -> bool:
         """这版 AstrBot 能不能让插件自己热重载（`Context.reload_star`，4.30.4 起）。"""
@@ -676,6 +692,8 @@ class PanelApi:
         ⚠️ 给的是**配置文件里现在的值**，不是 `Settings` 解析后的：多数项在插件构造时
         定型，改了要重载才生效——面板正是为此在保存后触发重载。
         ⚠️ 好感记录（`karma_records`）不在这里：它是原始 JSON，在「好感度」页按记录改。
+        `bots` 是现在在线的 aiocqhttp 机器人名；`qq_platform_id` 那一项多一个 `options`
+        （`panel.bot_choices`），面板据此画成下拉框。别的字符串项没有 `options`，照旧是文本框。
         """
         if not self.available:
             return _panel_unavailable()
@@ -686,6 +704,11 @@ class PanelApi:
             data = config_view(schema, self._config_get)
             data["instance"] = self.instance_id
             data["reload_supported"] = self._reload_supported()
+            bots = self._qq_bots()
+            data["bots"] = bots
+            for item in data["items"]:
+                if item["key"] == "qq_platform_id":
+                    item["options"] = panel.bot_choices(bots, item["value"])
             return self.json_response(data)
         except Exception as e:
             logger.error(f"NetherLink: 面板读取配置项失败: {e}")

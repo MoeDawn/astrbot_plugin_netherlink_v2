@@ -18,10 +18,12 @@ from astrbot.api import logger
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
 try:
-    from . import audit, bindings, defaults, handoff
+    from . import audit, bindings, data_dir, defaults, handoff
     from .nl_config import (
+        _as_str_list,
         _flatten,
         _parse_csv,
+        _parse_gate_servers,
         _parse_group_names,
         _parse_ws_ports,
         _read_int,
@@ -30,11 +32,14 @@ try:
 except ImportError:  # 插件以顶层模块方式加载时
     import audit
     import bindings
+    import data_dir
     import defaults
     import handoff
     from nl_config import (
+        _as_str_list,
         _flatten,
         _parse_csv,
+        _parse_gate_servers,
         _parse_group_names,
         _parse_ws_ports,
         _read_int,
@@ -106,8 +111,15 @@ class Settings:
         self.enable_cross_server: bool = bool(config.get("enable_cross_server", False))
         self.enable_actions: bool = bool(config.get("enable_actions", True))
         self.enable_binding: bool = bool(config.get("enable_binding", True))
-        self.binding_join_gate: bool = bool(config.get("binding_join_gate", False))
-        self.binding_gate_servers: set = _parse_csv(config.get("binding_gate_servers", []))
+        # 「踢出未绑定玩家的服务器」名单（2026-12-29 改版：原是「子开关 binding_join_gate + server-name
+        # 名单」）：一行一个端口或显示名，解析成**端口集合**（`nl_config._parse_gate_servers`）；
+        # 认不出的条目单列，启动日志与面板诊断里都看得到。留空 = 哪台都不踢（只发提示和验证码）。
+        self.binding_gate_servers: list = _as_str_list(config.get("binding_gate_servers", []))
+        self.binding_gate_ports: set = set()
+        self.binding_gate_unknown: list = []
+        self.binding_gate_ports, self.binding_gate_unknown = _parse_gate_servers(
+            self.binding_gate_servers, self.ws_bindings
+        )
         self.log_karma_changes: bool = bool(config.get("log_karma_changes", True))
         self.log_command_audit: bool = bool(config.get("log_command_audit", True))
 
@@ -165,13 +177,18 @@ class Settings:
         self.templates: dict = {}
 
         # ---- 数据目录 ----
+        # AstrBot 的约定：持久化数据放 data/plugin_data/<插件名>/（2026-12-29 市场审核要求；v0.0.2 及之前
+        # 写的是 data/plugin_data/netherlink/，还与旧版插件共用）。目录名就是插件 ID，不手写；
+        # 五个文件都从这一层拼（bindings / audit / handoff 的 *_path 只拼文件名）。
         self.data_dir: Path = Path(get_astrbot_plugin_data_path())
-        self.karma_dir: Path = self.data_dir / "netherlink"
+        self.karma_dir: Path = self.data_dir / PLUGIN_NAME
+        # 旧目录只用来做一次性迁移（main._migrate_legacy_data）和「旧版动作目录可删」的提示
+        self.legacy_data_dir: Path = self.data_dir / data_dir.LEGACY_DIR_NAME
         self.karma_path: Path = self.karma_dir / "karma.json"
         self.prompt_path: Path = self.karma_dir / "prompts.json"
-        self.bindings_path: Path = bindings.bindings_path(self.data_dir)
-        self.audit_path: Path = audit.audit_path(self.data_dir)
-        self.handoff_path: Path = handoff.handoff_path(self.data_dir)
+        self.bindings_path: Path = bindings.bindings_path(self.karma_dir)
+        self.audit_path: Path = audit.audit_path(self.karma_dir)
+        self.handoff_path: Path = handoff.handoff_path(self.karma_dir)
 
         # ---- 启动诊断（只报一次）----
         self._log_parsed_config()
@@ -189,7 +206,7 @@ class Settings:
     def _log_parsed_config(self) -> None:
         """启动时打出**解析之后**的四项。"""
         servers = "、".join(
-            f"{disp}({port})" for disp, port in self.ws_bindings
+            f"{disp or DEFAULT_SERVER_DISPLAY}({port})" for disp, port in self.ws_bindings
         ) or "无"
         groups = "、".join(
             f"{name}({gid})" for gid, name in self.group_names.items()
@@ -199,9 +216,9 @@ class Settings:
             f"mc: {'、'.join(sorted(self.admin_mc)) or '无'}"
         )
         binding = "已开启" if self.enable_binding else "未开启"
-        if self.enable_binding and self.binding_gate_servers:
-            binding += "（强制绑定名单: " + "、".join(
-                sorted(self.binding_gate_servers)
+        if self.enable_binding:
+            binding += "（踢未绑定玩家的服务器: " + (
+                "、".join(self.gate_server_labels()) or "不踢人"
             ) + "）"
         logger.info(
             "NetherLink: 已配置的服务器 —— %s\n"
@@ -210,9 +227,28 @@ class Settings:
             "NetherLink: 账号绑定 —— %s",
             servers, groups, admins, binding,
         )
+        if self.binding_gate_unknown:
+            logger.warning(
+                "NetherLink: binding_gate_servers 里有认不出的条目，已忽略: %s"
+                "——一行一个，填 ws_ports 里的端口（如 9001）或显示名（如 生存服）；现在可填的有: %s",
+                "、".join(self.binding_gate_unknown), servers,
+            )
 
-    def binding_gate_applies(self, server_id: str) -> bool:
-        """这台服务器要不要踢未绑定玩家（按 server-name 精确匹配）。"""
-        if not self.binding_gate_servers:
-            return True
-        return str(server_id or "") in self.binding_gate_servers
+    def gate_server_labels(self) -> list:
+        """名单里的端口 → `显示名(端口)`，按 ws_ports 里的顺序。启动日志与面板诊断共用。"""
+        return [
+            f"{label or DEFAULT_SERVER_DISPLAY}({port})"
+            for label, port in self.ws_bindings
+            if port in self.binding_gate_ports
+        ]
+
+    def binding_gate_applies(self, port) -> bool:
+        """这个端口（ws_ports 里的一台）要不要踢未绑定玩家。端口未知（None / 没连上）→ 不踢。
+
+        ⚠️ 名单认的是**端口**（或 ws_ports 里的显示名），不是上报名：调用方拿上报名反查端口
+        （`main.port_of_server`）再问这里。
+        """
+        try:
+            return int(port) in self.binding_gate_ports
+        except (TypeError, ValueError):
+            return False

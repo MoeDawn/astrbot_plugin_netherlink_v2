@@ -182,7 +182,7 @@ def is_unbound(table: dict, player: str, ignored: set, enabled: bool,
     「要不要把他挡在门外」——而调用方拿一个 bool 同时决定了**发不发提示**与
     **踢不踢人**。用户要求把这两件事拆开：
       · `enable_binding`（总开关）管「有没有绑定功能」⇒ 决定**发不发提示**；
-      · `binding_join_gate`（子开关）管「踢不踢」。
+      · `binding_gate_servers`（踢人名单，2026-12-29 起代替子开关 `binding_join_gate`）管「踢不踢」。
     所以本函数现在只回答「该不该提醒他**，**完全不涉及踢人**。
     ⚠️ 传进来的 `enabled` 应当是**总开关**（`enable_binding`），不是两者的与。
 

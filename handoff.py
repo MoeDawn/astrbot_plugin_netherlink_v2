@@ -23,12 +23,12 @@ from pathlib import Path
 
 
 def handoff_path(data_dir: Path) -> Path:
-    """`<插件数据根>/netherlink/handoff.json`（与 audit.jsonl 同一层）。
+    """`<插件数据目录>/handoff.json`（与 audit.jsonl 同一层）。
 
-    ⚠️ `data_dir` 是**插件数据根**（`get_astrbot_plugin_data_path()` 的返回值），
-    不是 `netherlink/` 那一层——本函数自己拼，与 `audit.audit_path` 同一个约定。
+    ⚠️ `data_dir` 是**插件自己的数据目录**（`settings.karma_dir`），不是 `plugin_data/` 根——
+    本函数只拼文件名，与 `audit.audit_path` 同一个约定。
     """
-    return Path(data_dir) / "netherlink" / "handoff.json"
+    return Path(data_dir) / "handoff.json"
 
 
 def write_handoff(path: Path, servers) -> bool:

@@ -658,6 +658,16 @@ function renderDiagnostics() {
     "配置项 group_names 的键——只有这些群的消息会与 MC 互通。",
     "group_names",
   ));
+  // 「踢出未绑定玩家的服务器」名单解析之后的样子；留空 = 不踢人（灰字，不是错误）
+  const gate = data.gate_servers && typeof data.gate_servers === "object" ? data.gate_servers : {};
+  const gatePorts = Array.isArray(gate.ports) ? gate.ports : [];
+  tbody.appendChild(diagnosticsRow(
+    "踢未绑定玩家的服务器",
+    diagnosticsGate(gate),
+    "来自配置项 binding_gate_servers：一行一个端口或显示名。名单里的服务器未绑定玩家进服会被踢，名单外的只发提示和验证码。只在「启用账号绑定」开启时生效。",
+    "binding_gate_servers",
+    gatePorts.length === 0,
+  ));
 
   const bindings = data.ws_bindings || [];
   if (!bindings.length) {
@@ -692,13 +702,15 @@ function renderDiagnostics() {
   }
 }
 
-/** 一行诊断结果：已配置 = 绿，未配置 = 灰（不是错误）。 */
-function diagnosticsRow(label, value, note, configKey) {
+/** 一行诊断结果：已配置 = 绿，未配置 = 灰（不是错误）。
+ *  `muted` = 值不是「未配置」但也别标绿（如踢人名单留空的「不踢人」）。 */
+function diagnosticsRow(label, value, note, configKey, muted) {
   const tr = document.createElement("tr");
   tr.appendChild(cell(label));
-  const configured = value && value !== DIAGNOSTICS_UNCONFIGURED;
+  const unconfigured = value === DIAGNOSTICS_UNCONFIGURED;
+  const configured = value && !unconfigured && !muted;
   // 「未配置」要指出**去哪个配置项改**。
-  const shown = configured ? value : value + (configKey ? " · " + configKey : "");
+  const shown = unconfigured && configKey ? value + " · " + configKey : value;
   const valueCell = cell(shown, "mono " + (configured ? "tone-ok" : "tone-muted"));
   if (configKey) {
     valueCell.title = "配置项 " + configKey;
@@ -728,6 +740,18 @@ function diagnosticsGroups(groups) {
     parts.push(name && name !== id ? id + "（" + name + "）" : String(id));
   }
   return parts.join("、");
+}
+
+/** 踢人名单 → 一行文字。空 = 不踢人；认不出的条目（服务端已忽略）跟在后面。 */
+function diagnosticsGate(gate) {
+  const data = gate && typeof gate === "object" ? gate : {};
+  const ports = Array.isArray(data.ports) ? data.ports : [];
+  const unknown = Array.isArray(data.unknown) ? data.unknown : [];
+  let out = ports.length ? ports.join("、") : "不踢人";
+  if (unknown.length) {
+    out += "（认不出，已忽略：" + unknown.join("、") + "）";
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,7 +890,9 @@ function configRow(item, drafts) {
 
   const meta = el("div", "cfg__meta");
   meta.appendChild(el("span", "cfg__default", configDefaultText(item)));
-  const field = document.createElement(item.type === "list" ? "textarea" : "input");
+  // 字符串项带 options（服务端给 [{value, label}]，现在只有「发群消息的机器人」）就画成下拉框
+  const choices = item.type === "string" && Array.isArray(item.options) ? item.options : null;
+  const field = document.createElement(item.type === "list" ? "textarea" : (choices ? "select" : "input"));
   const btnReset = button("恢复默认", "btn", () => {
     configWrite(item, field, item.default);
     syncConfig();
@@ -890,6 +916,15 @@ function configRow(item, drafts) {
     field.className = "input cfg__area";
     field.rows = Math.min(8, Math.max(2, (Array.isArray(item.value) ? item.value.length : 0) + 1));
     field.spellcheck = false;
+    control.appendChild(field);
+  } else if (choices) {
+    field.className = "input cfg__input cfg__select";
+    for (const choice of choices) {
+      const option = document.createElement("option");
+      option.value = choice.value;
+      option.textContent = choice.label;
+      field.appendChild(option);
+    }
     control.appendChild(field);
   } else {
     field.className = "input cfg__input";

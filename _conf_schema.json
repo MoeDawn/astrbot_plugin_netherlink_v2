@@ -44,7 +44,7 @@
         "description": "发群消息的机器人",
         "type": "string",
         "default": "",
-        "hint": "填 WebUI「机器人」页里的机器人名称。留空则用最后发言的那个机器人。⚠️ 名称写错时不推送，日志里会列出可用的名称。",
+        "hint": "填 WebUI「机器人」页里的机器人名称。留空则用最后发言的那个机器人；NetherLink 面板的「配置」页里是下拉框，直接选。⚠️ 名称写错时不推送，日志里会列出可用的名称。",
         "show_key": true
       },
       "enable_chat": {
@@ -176,24 +176,13 @@
         },
         "show_key": true
       },
-      "binding_join_gate": {
-        "description": "未绑定的玩家进服时踢出",
-        "type": "bool",
-        "default": false,
-        "hint": "关掉时只提示不踢人，玩家照常进服。",
-        "condition": {
-          "enable_binding": true
-        },
-        "show_key": true
-      },
       "binding_gate_servers": {
-        "description": "强制绑定的服务器",
+        "description": "踢出未绑定玩家的服务器",
         "type": "list",
         "default": [],
-        "hint": "填 MC 端上报的 server-name。留空则所有服务器都强制绑定；填了则名单外的服务器不踢人，但仍发提示和验证码。",
+        "hint": "一行一个，写 ws_ports 里的端口（如 9001）或显示名（如 生存服）都行。留空 = 哪台都不踢，只发提示和验证码。认不出的条目不生效，启动日志会列出可填的。",
         "condition": {
-          "enable_binding": true,
-          "binding_join_gate": true
+          "enable_binding": true
         },
         "show_key": true
       },
@@ -325,7 +314,7 @@
         "description": "记录指令审计",
         "type": "bool",
         "default": true,
-        "hint": "每次 AI 执行指令都写一条日志，并存到 data/plugin_data/netherlink/audit.jsonl，面板的「指令审计」读它。",
+        "hint": "每次 AI 执行指令都写一条日志，并存到 data/plugin_data/astrbot_plugin_netherlink_v2/audit.jsonl，面板的「指令审计」读它。",
         "show_key": true
       },
       "karma_records": {

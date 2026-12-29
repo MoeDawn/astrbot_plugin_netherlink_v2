@@ -1122,6 +1122,13 @@ code {
   flex: 0 1 160px;
   font-variant-numeric: tabular-nums;
 }
+/* 配置页的下拉框（「发群消息的机器人」）：沿用输入框的样子，宽度够放下「自动（最后发言的机器人）」 */
+.cfg__select {
+  flex: 0 1 auto;
+  min-width: 14em;
+  max-width: 100%;
+  cursor: pointer;
+}
 .cfg__area {
   flex: 1 1 100%;
   min-height: 64px;

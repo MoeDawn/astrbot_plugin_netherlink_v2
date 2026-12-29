@@ -136,7 +136,7 @@ def bindings_view(table: dict, query: str = "") -> list:
 
 
 def diagnostics_view(admin_mc, admin_qq, group_names, ws_bindings,
-                     online_ports=()) -> dict:
+                     online_ports=(), gate_servers=None) -> dict:
     """配置诊断：**解析之后**的四项，用来回答「我配的东西到底被读成了什么」。
 
     这正是启动日志那条「配置解析结果」的可视化版本——排查配置不生效时，
@@ -152,11 +152,14 @@ def diagnostics_view(admin_mc, admin_qq, group_names, ws_bindings,
     ⚠️ 只报这四项。**不顺手加**别的东西（如「面板是否可用」）：这个形状是面板与
     诊断页的接口，多出来的字段没人消费，却会被当成契约的一部分。
 
-    🔴 **`online_ports` 是唯一的例外**（2026-10-17 加）：端口绑定这一行要
+    🔴 **`online_ports` 是第一个例外**（2026-10-17 加）：端口绑定这一行要
     标出「这台现在连上了没」。不靠它的话，管理员得在「端口绑定」与「在线服务器」
     两个节之间来回对号，而两处列名都叫「显示名」。
     ⚠️ `ws_bindings` 的**形状不动**（仍是 `[(显示名, 端口)]`）—— 那是既有契约，
     在线状态走**独立字段**。
+    🔴 **`gate_servers` 是第二个例外**（2026-12-29 加，第十九轮）：「踢出未绑定玩家的服务器」
+    名单解析之后的样子 `{ports: [显示名(端口), ...], unknown: [认不出的条目, ...]}`——
+    配了却不生效的条目只在这里和启动日志里看得到。
     """
     return {
         "admin_mc": sorted(str(x) for x in (admin_mc or ())),
@@ -165,6 +168,11 @@ def diagnostics_view(admin_mc, admin_qq, group_names, ws_bindings,
         "ws_bindings": list(ws_bindings or []),
         # 正在连着的端口号（升序）。
         "online_ports": sorted(int(p) for p in (online_ports or ())),
+        # 「踢出未绑定玩家的服务器」名单：解析成 显示名(端口)；认不出的条目单列（都原样带过，是字符串）。
+        "gate_servers": {
+            "ports": [str(x) for x in ((gate_servers or {}).get("ports") or ())],
+            "unknown": [str(x) for x in ((gate_servers or {}).get("unknown") or ())],
+        },
     }
 
 
@@ -462,6 +470,30 @@ def quick_command_items(items) -> tuple:
         name, cmd, server = parts
         out.append("|".join([name, cmd] + ([server] if server else [])))
     return out, None
+
+
+# 「发群消息的机器人」在面板里是下拉框（2026-12-29，第十九轮；AstrBot 自己的配置页没有机器人选择器，
+# 那里仍是文本框）。第一项留空 = 自动；名单是现在在线的 aiocqhttp 机器人（panel_api._qq_bots）
+BOT_AUTO_LABEL = "自动（最后发言的机器人）"
+BOT_MISSING_SUFFIX = "（不在线或不存在）"
+
+
+def bot_choices(bots, current) -> list:
+    """下拉框的选项 `[{value, label}]`。
+
+    * 第一项留空 = 自动（配置项留空的语义：最后发言的那个机器人）；
+    * 后面是在线的机器人名，去重保序；
+    * 当前配置的值不在名单里（机器人没上线 / 名字写错）也列在最后并注明——不然 <select> 选不中任何一项，
+      管理员会以为配置被清空了；选别的项才会覆盖它。
+    """
+    names = list(dict.fromkeys(str(name) for name in (bots or []) if name))
+    current = "" if current is None else str(current)
+    out = [{"value": "", "label": BOT_AUTO_LABEL}]
+    for name in names:
+        out.append({"value": name, "label": name})
+    if current and current not in names:
+        out.append({"value": current, "label": current + BOT_MISSING_SUFFIX})
+    return out
 
 
 def _type_label(value) -> str:

@@ -4,7 +4,7 @@
 一个键 = 一个**游戏 ID**（MC 端上报的规范拼写），值含绑定的 QQ 号与一份
 **绑定当时**的群昵称快照（不实时更新——每条群消息都去刷新会平白多一次写盘）。
 
-⚠️ 与 `karma.json` / `audit.jsonl` 同目录（`netherlink/`），便于整体备份。
+⚠️ 与 `karma.json` / `audit.jsonl` 同目录（`data/plugin_data/<插件名>/`，v0.0.3 起），便于整体备份。
 
 ⚠️ **命名**：本模块刻意用 `load` / `save` / `upsert` / `lookup` / `record_for`，
 不用 `_load_bindings` / `_save_bindings` 这类名字——项目的契约测试
@@ -20,12 +20,13 @@ except ImportError:  # 插件以顶层模块方式加载时
 
 
 def bindings_path(data_dir: Path) -> Path:
-    """绑定表的位置：`<插件数据根>/netherlink/bindings.json`。
+    """绑定表的位置：`<插件数据目录>/bindings.json`。
 
-    ⚠️ `data_dir` 是**插件数据根**（`get_astrbot_plugin_data_path()` 的返回值，
-    形如 `.../plugin_data`），不是 `netherlink/` 那一层——本函数自己拼。
+    ⚠️ `data_dir` 是**插件自己的数据目录**（`settings.karma_dir`，即
+    `data/plugin_data/<插件名>/`，v0.0.3 起），不是 `plugin_data/` 根——本函数只拼文件名，
+    目录名由 settings 给（那是唯一知道插件 ID 的地方）。
     """
-    return Path(data_dir) / "netherlink" / "bindings.json"
+    return Path(data_dir) / "bindings.json"
 
 
 def load(path: Path) -> dict:
