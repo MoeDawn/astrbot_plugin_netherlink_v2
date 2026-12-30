@@ -64,7 +64,7 @@ class ActionResultTests(unittest.IsolatedAsyncioTestCase):
         await self.flow._offer(tool, values, [], {}, 1, event, "s")
         return self.plugin._action_token_seq
 
-    async def gift(self, decision="accept"):
+    async def gift(self, decision="accept", **extra):
         event, _ = await self.request("A")
         with patch.object(
             action_flow.item_ops.ItemOps, "take", AsyncMock(return_value=[self.item])
@@ -76,9 +76,51 @@ class ActionResultTests(unittest.IsolatedAsyncioTestCase):
                     decision=decision,
                     items=[{"id": "apple"}],
                     delta=1,
-                    message="谢谢",
+                    **extra,
                 ),
             )
+
+    def test_gift_schema_does_not_request_a_second_reply(self):
+        params = action_flow.mc_tools.spec_of("mc_gift").params
+        self.assertNotIn("message", params["properties"])
+        self.assertNotIn("message", params["required"])
+
+    async def check_gift_announcement(self, decision, expected):
+        # 走真实播报逻辑，模拟旧提示词仍让模型填 message、旧模板也仍在的情况。
+        del self.flow._announce
+        settings = self.plugin.settings
+        settings.mc_bot_name = "Bot"
+        settings.templates = {s["tkey"]: s["default"] for s in defaults.TEMPLATE_SPECS}
+        settings.templates["action_gift_say"] = '"{say}"'
+        transport = self.plugin.transport
+        transport.broadcast = AsyncMock()
+        transport.fmt = str.format
+        replies = []
+
+        async def send(frame, server):
+            if frame["type"] == "action_run":
+                await self.flow.handle_action_result("Alex", frame["token"], True)
+            elif frame["type"] == "bot_reply":
+                replies.append(frame)
+            return True
+
+        transport.send_to_mc.side_effect = send
+        result = await self.gift(decision, message="旧版留言")
+        self.assertNotIn("留言", result)
+        self.assertEqual(len(replies), 1)
+        frame = replies[0]
+        self.assertIn(expected, frame["line"])
+        self.assertNotIn("旧版留言", frame["line"])
+        self.assertEqual(frame["parts"][0]["items"][0]["id"], self.item["id"])
+        transport.broadcast.assert_awaited_once_with(frame["line"])
+        self.plugin.karma.add.assert_awaited_once()
+        self.plugin.audit_log.append.assert_called_once()
+
+    async def test_gift_accept_announces_only_result(self):
+        await self.check_gift_announcement("accept", "被接受")
+
+    async def test_gift_reject_announces_only_result(self):
+        await self.check_gift_announcement("reject", "被拒绝")
 
     async def test_gift_does_not_wait_for_broadcast(self):
         release = asyncio.Event()
@@ -198,6 +240,7 @@ if __name__ == "__main__":
         os.environ["ASTRBOT_ROOT"] = root
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         import action_flow
+        import defaults
         from main import NetherLinkPlugin
 
         unittest.main()

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """提示词与消息模板的默认值与元数据。
 
-面板「消息模板」页管理的 38 条文本（17 条提示词 + 21 条消息模板）在这里且只在这里有默认值，
+面板「消息模板」页管理的提示词和消息模板统一在这里定义默认值，
 `prompt_store.PromptStore` 读它铺底、校验与恢复默认都按 `PROMPT_SPECS` 走。
 
 AI 不出任何价格：工具说明里没有公式，价目表是单独一条文本（`item_price_table`），
@@ -57,13 +57,12 @@ DEFAULT_MC_GIFT_TOOL_DESC = """\
 玩家要把东西送给你时使用.先按下面的标准判断是礼物还是垃圾:
 - 礼物(收下):花了心思或本身有价值,如稀有物、打到的战利品、有纪念意义的东西.
 - 垃圾(婉拒):随手可得的(泥土,石头,沙子,圆石),或刷怪塔、机器能量产的成组物品(铁锭,火药,花).成组倾倒一律婉拒.
-然后填三个判断:
+填写收礼决定和好感变化。
 - decision:收下填 accept,婉拒填 reject.
 - delta:这次他的好感怎么变,正数加、负数减,你按东西的价值定;随手可得的填负数或 0.
-- message:一句话留言,会跟在公屏播报后面,像你当面说的那句.收下如"勉为其难收下这份心意吧",婉拒如"这种垃圾也亏你拿得出手".
 items 填他送的东西:他拿在手上送的不用填;说了是什么就填 id 和 count;婉拒时不知道是什么也要写出 display_name.槽位不用你找.
-调用后立刻生效,没有确认卡:收下会直接拿走那些东西(只拿普通的,分不清是哪一组就不拿);两种都会在公屏和群里播报.
-判断完回一句话就好,不要再调别的工具."""
+送礼没有确认卡，收下会直接拿走那些东西（只拿普通的，分不清是哪一组就不拿）。插件会在公屏和群里播报结算结果。
+收到结算结果后直接回复玩家一句话，不要再调别的工具。"""
 
 DEFAULT_MC_EFFECT_TOOL_DESC = """\
 给玩家药水效果.价格由插件算:发光最便宜,抗性提升最贵,等级越高、时间越长越贵.
@@ -218,7 +217,6 @@ DEFAULT_SERVER_OFFLINE = "[{server}] 服务器已断开"
 DEFAULT_ACTION_TRADE = "{player} {summary}"
 DEFAULT_ACTION_GIFT_ACCEPT = "{player} 向 {bot} 赠送了 {items},被接受了, 好感值 {delta}!"
 DEFAULT_ACTION_GIFT_REJECT = "{player} 向 {bot} 赠送了 {items},被拒绝了, 好感值 {delta}!"
-DEFAULT_ACTION_GIFT_SAY = "\"{say}\""
 DEFAULT_ACTION_EFFECT = "{player} 获得效果 {effect},持续 {duration}"
 DEFAULT_ACTION_TELEPORT = "{player} 被传送到了 {target}"
 
@@ -376,9 +374,6 @@ PROMPT_SPECS = (
           DEFAULT_ACTION_GIFT_REJECT,
           ("{player}", "{items}", "{delta}", "{bot}", "{server}"),
           tkey="action_gift_reject"),
-    _spec("template_action_gift_say", "template", "动作", "送礼留言播报",
-          "AI 的那句留言,跟在送礼结果后面单独一行;{say} 是 AI 写的话",
-          DEFAULT_ACTION_GIFT_SAY, ("{say}",), tkey="action_gift_say"),
     _spec("template_action_effect", "template", "动作", "效果完成播报",
           "{effect} 是效果中文名,{duration} 如「10 分钟」「永久」",
           DEFAULT_ACTION_EFFECT,

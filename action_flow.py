@@ -10,7 +10,7 @@
     → 玩家点确认 → MC 执行 steps → 回报 action_result → 扣好感、审计、播报，原对话下次请求时带上结果
 
 送礼（mc_gift）没有确认卡：校验 → 认物品 → `action_run` 让 MC 立即执行 → 回报 →
-    动好感（多少由 AI 定）、播报两行（结果 + AI 的留言）、审计。
+    动好感（多少由 AI 定）、审计、播报结果。AI 的答复由 AstrBot 发送。
 
 免费工具（mc_inspect / mc_command / mc_karma）直接执行，当场返回。
 
@@ -376,7 +376,7 @@ class ActionFlow:
         """送礼：没有确认卡，AI 说收就收、说拒就拒，好感变化也是它定的。
 
         收下 = 把东西从玩家身上拿走（`action_run`，MC 端复核后执行）再动好感；
-        婉拒 = 不碰游戏，直接动好感。两种都在公屏和群里播报两行：结果 + AI 的留言。
+        婉拒 = 不碰游戏，直接动好感。两种都只在公屏和群里播报结算结果。
         MC 没回话时执行状态未知，不能提示玩家重试。
         """
         values = mc_tools.validate_gift(raw)
@@ -417,8 +417,7 @@ class ActionFlow:
             await self._settle(self._new_item(values, [], server_id), True, "")
         segs = mc_tools.segments_text(mc_tools.gift_segments(values["items"]))
         return (f"已{'收下' if accept else '婉拒'} {player} 的 {segs}，"
-                f"好感 {_signed(values['delta'])}。留言由插件负责播报。"
-                f"回一句话就好，不要再调工具。")
+                f"好感 {_signed(values['delta'])}。回一句话就好，不要再调工具。")
 
     def _new_item(self, values: dict, steps: list, server_id: str) -> PendingAction:
         """造一条送礼的待结算项（token 单调递增，与确认卡共用一个序列）。"""
@@ -645,47 +644,42 @@ class ActionFlow:
 
     async def _announce(self, tool: str, values: dict, server_id: str, cost: int,
                         segments: list = ()) -> None:
-        """执行成功后在公屏（+ 绑定群）播报。播报失败不连累扣费 / 执行。
-
-        一次可以播几行（送礼是「结果 + AI 的留言」两行），按顺序发。
-        """
+        """只播报一条结算结果。对玩家的回复由 AstrBot 正常发送。"""
         try:
             templates = self.plugin.settings.templates
             player = values["player"]
             server = self.plugin.transport.server_display(server_id)
-            lines = []            # [(模板 id, 占位符, 结构化部件)]
+            parts = []
             if tool == "mc_trade":
-                lines.append(("action_trade", {"summary": mc_tools.segments_text(segments)}, []))
+                key = "action_trade"
+                kw = {"summary": mc_tools.segments_text(segments)}
             elif tool == "mc_gift":
                 accept = values["decision"] == "accept"
-                segs = mc_tools.gift_segments(values["items"])
-                lines.append((
-                    "action_gift_accept" if accept else "action_gift_reject",
-                    {"items": mc_tools.segments_text(segs), "delta": _signed(values["delta"])},
-                    # 带真实 ID 的条目才有悬停：收下后那一格空了，只能靠它
-                    mc_tools.segments_parts(segs)))
-                lines.append(("action_gift_say", {"say": values["message"]}, []))
+                key = "action_gift_accept" if accept else "action_gift_reject"
+                kw = {"items": mc_tools.segments_text(segments), "delta": _signed(values["delta"])}
+                # 收下后原槽位已空，靠结算时的物品信息保留悬停详情。
+                parts = mc_tools.segments_parts(segments)
             elif tool == "mc_effect":
-                lines.append(("action_effect", {
-                    "effect": mc_tools.effect_display_name(values["effect"]),
-                    "duration": mc_tools.format_duration(values["seconds"])}, []))
+                key = "action_effect"
+                kw = {"effect": mc_tools.effect_display_name(values["effect"]),
+                      "duration": mc_tools.format_duration(values["seconds"])}
             else:
-                lines.append(("action_teleport", {"target": values.get("target", "")}, []))
-            for key, kw, parts in lines:
-                tpl = templates.get(key, "")
-                if not tpl:
-                    continue
-                line = self.plugin.transport.fmt(
-                    tpl, **dict(kw, player=player, cost=cost, server=server,
-                                bot=self.plugin.settings.mc_bot_name))
-                if not line:
-                    continue
-                payload = {"type": "bot_reply", "line": line}
-                if parts:
-                    payload["parts"] = parts
-                    payload["player"] = player
-                await self.plugin.transport.send_to_mc(payload, server_id)
-                await self.plugin.transport.broadcast(line)
+                key = "action_teleport"
+                kw = {"target": values.get("target", "")}
+            tpl = templates.get(key, "")
+            if not tpl:
+                return
+            line = self.plugin.transport.fmt(
+                tpl, player=player, cost=cost, server=server,
+                bot=self.plugin.settings.mc_bot_name, **kw)
+            if not line:
+                return
+            payload = {"type": "bot_reply", "line": line}
+            if parts:
+                payload["parts"] = parts
+                payload["player"] = player
+            await self.plugin.transport.send_to_mc(payload, server_id)
+            await self.plugin.transport.broadcast(line)
         except Exception as e:
             logger.warning(f"NetherLink: 工具完成播报失败（忽略）: {e}")
 
