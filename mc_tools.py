@@ -238,8 +238,6 @@ _ITEM_ID = {"type": "string", "pattern": _ID_PATTERN}
 # 「他拿在主手的那一组」。槽位由插件自己找（item_ops），AI 不填槽位
 _FROM = {"type": "string", "enum": ["hand"],
          "description": "填 hand 表示他拿在主手的那一组（数量不填 = 整组）"}
-_RE_SAY_ILLEGAL = re.compile(r"[§\x00-\x1f\x7f]")
-MESSAGE_MAX = 60                   # AI 留言最长字数（公屏一行放得下）
 
 SERVER_DESC_ID = "server_param_desc"
 INSPECT_DEFAULT_LIMIT = 50    # 整个背包 42 格一次列完
@@ -371,8 +369,6 @@ def tool_specs() -> tuple:
                                  "description": "收下填 accept，婉拒填 reject（判断标准见工具说明）"},
                     "delta": {"type": "integer",
                               "description": "这次他的好感怎么变：正数加、负数减，你按东西的价值定"},
-                    "message": {"type": "string", "maxLength": MESSAGE_MAX,
-                                "description": "一句话留言，跟在公屏播报后面，像你当面说的那句"},
                     "items": {"type": "array",
                               "items": dict(_object({
                                   "id": dict(_ITEM_ID), "count": dict(_COUNT),
@@ -381,7 +377,7 @@ def tool_specs() -> tuple:
                               "description": (
                                   "他送的东西，数组。每项：id、count（默认 1）、display_name（中文名，可省）；"
                                   "他拿在主手送的不用填。婉拒时不知道是什么也要写出 display_name")},
-                }, ("player", "decision", "delta", "message")),
+                }, ("player", "decision", "delta")),
                 {"server": SERVER_DESC_ID}, True,
                 "好感变化由 AI 定，正负都可", "无"),
             ToolSpec(
@@ -692,19 +688,6 @@ def _modify_want(raw, at: str) -> dict:
             "components_ir": ir, "enchant_add": add, "enchant_remove": remove}
 
 
-def normalize_message(value) -> str:
-    """AI 的留言：一行、不带 § 码与控制字符；首尾的引号去掉（引号由播报模板加）。"""
-    text = re.sub(r"§.", "", str(value if value is not None else ""))   # § 码连同后面那个字符
-    text = re.sub(r"\s+", " ", text)                  # 换行、连续空白并成一个空格
-    text = _RE_SAY_ILLEGAL.sub("", text).strip()      # 其余控制字符
-    text = text.strip('"“”「」『』').strip()
-    if not text:
-        raise ToolParamError("message 不能是空的：说一句你想让大家都看到的话")
-    if len(text) > MESSAGE_MAX:
-        raise ToolParamError("message 太长（最多 %d 字）" % MESSAGE_MAX)
-    return text
-
-
 def _items(value, where: str) -> list:
     """give 的条目：`{id, count, name, components_ir?}`。"""
     if value in (None, ""):
@@ -756,17 +739,17 @@ def validate_trade(raw) -> dict:
 
 
 def validate_gift(raw) -> dict:
+    # 兼容旧提示词或对话历史引导模型传入的 message，忽略它，避免重复回复。
     _check_keys(raw, "mc_gift", ("player", "decision", "delta", "message", "items", "server"))
     player = _player(raw)
     decision = str(raw.get("decision") or "").strip().lower()
     if decision not in ("accept", "reject"):
         raise ToolParamError("decision 只能是 accept（收下）或 reject（婉拒）")
     delta = normalize_int(raw.get("delta"), -10 ** 6, 10 ** 6)
-    message = normalize_message(raw.get("message"))
     # 婉拒不动游戏：不知道是什么也要能播报，所以允许只有 display_name 的条目
     items = [_take_want(r, at, nameless=(decision == "reject"))
              for at, r in _each(raw.get("items"), "items", _TAKE_KEYS)]
-    return {"player": player, "decision": decision, "delta": delta, "message": message,
+    return {"player": player, "decision": decision, "delta": delta,
             "items": items, "server": _server(raw)}
 
 

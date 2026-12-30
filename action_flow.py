@@ -7,10 +7,10 @@
 
 定价工具（mc_trade / mc_effect / mc_teleport）：
     校验参数 → 认物品 / 量坐标 / 定位 → 定价 → 查余额 → 发卡（**什么都不执行**）
-    → 玩家点确认 → MC 执行 steps → 回报 action_result → 扣好感、播报、审计、写回会话
+    → 玩家点确认 → MC 执行 steps → 回报 action_result → 扣好感、审计、播报，原对话下次请求时带上结果
 
 送礼（mc_gift）没有确认卡：校验 → 认物品 → `action_run` 让 MC 立即执行 → 回报 →
-    动好感（多少由 AI 定）、播报两行（结果 + AI 的留言）、审计。
+    动好感（多少由 AI 定）、审计、播报结果。AI 的答复由 AstrBot 发送。
 
 免费工具（mc_inspect / mc_command / mc_karma）直接执行，当场返回。
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -54,9 +55,22 @@ except ImportError:  # 插件以顶层模块方式加载时
 # 确认卡 token 的起点。单调递增、绝不复用：复用会让上一张过期卡的旧 token 撞上新卡。
 TOKEN_BASE = 10000
 
-# 送礼收下时等 MC 回报的秒数。旧版 MC 插件不认识 `action_run`（不回话），到点按失败处理
+# 送礼收下时等 MC 回报的秒数。超时只能说明没有及时收到结果。
 RUN_TIMEOUT = 8.0
 RUN_GRACE = 2.0                     # MC 端自己到点前必须回话，这边再多等这么久
+
+
+NOTICE_TTL = 1800.0  # 半小时后丢弃未读确认卡结果
+NOTICE_LIMIT = 128   # 所有对话共用的回执上限
+NOTICE_BATCH = 8     # 每次请求携带的回执上限
+
+
+@dataclass(frozen=True)
+class ActionNotice:
+    expires_at: float
+    cid: str
+    token: int
+    text: str
 
 
 @dataclass
@@ -77,9 +91,8 @@ class PendingAction:
     deadline: float
     # 这次动作对好感的**带符号**变化：定价工具是 -cost，送礼是 AI 定的 delta。
     karma_delta: int = 0
-    # 发起这次动作的会话。玩家点确认后要把结果写回这个会话，否则 AI 的历史里
-    # 永远停在「已发卡，等你点」。
-    origin_umo: str = ""
+    # 发卡时的具体对话。玩家确认时，同一群或游戏服可能已经切换对话。
+    origin_cid: str = ""
     # 不等玩家点的那种（送礼收下）：MC 回报后把 `(ok, detail)` 放进这个 future，
     # 工具调用那边正等着它
     done: object = None
@@ -122,11 +135,12 @@ def _signed(n: int) -> str:
 
 
 class ActionFlow:
-    """工具编排接缝。本对象除了一份价目表缓存外没有状态，重建它不会丢东西。"""
+    """工具编排，缓存价目表和待带入下一轮的确认卡结果。"""
 
     def __init__(self, plugin) -> None:
         self.plugin = plugin
         self._price_cache = (None, None)
+        self._notices: deque[ActionNotice] = deque(maxlen=NOTICE_LIMIT)
 
     # ------------------------------------------------------------------
     # 价目表
@@ -362,8 +376,8 @@ class ActionFlow:
         """送礼：没有确认卡，AI 说收就收、说拒就拒，好感变化也是它定的。
 
         收下 = 把东西从玩家身上拿走（`action_run`，MC 端复核后执行）再动好感；
-        婉拒 = 不碰游戏，直接动好感。两种都在公屏和群里播报两行：结果 + AI 的留言。
-        MC 没回话或回报失败时**什么都不动**（东西、好感、播报都没有）。
+        婉拒 = 不碰游戏，直接动好感。两种都只在公屏和群里播报结算结果。
+        MC 没回话时执行状态未知，不能提示玩家重试。
         """
         values = mc_tools.validate_gift(raw)
         player = values["player"]
@@ -391,7 +405,7 @@ class ActionFlow:
         except snapshot_mod.SnapshotError as e:
             return str(e)
         if accept:
-            state, ok, detail = await self._run_now(values, server_id, event)
+            state, ok, detail = await self._run_now(values, server_id)
             if state != "done":
                 return detail
             if not ok:
@@ -400,13 +414,12 @@ class ActionFlow:
                         f"用 mc_inspect 看一眼他现在拿的是什么再试，"
                         f"或者改成婉拒（decision 填 reject）。")
         else:
-            await self._settle(self._new_item(values, [], server_id, event), True, "")
+            await self._settle(self._new_item(values, [], server_id), True, "")
         segs = mc_tools.segments_text(mc_tools.gift_segments(values["items"]))
         return (f"已{'收下' if accept else '婉拒'} {player} 的 {segs}，"
-                f"好感 {_signed(values['delta'])}。公屏和群里已播出你的留言。"
-                f"回一句话就好，不要再调工具。")
+                f"好感 {_signed(values['delta'])}。回一句话就好，不要再调工具。")
 
-    def _new_item(self, values: dict, steps: list, server_id: str, event) -> PendingAction:
+    def _new_item(self, values: dict, steps: list, server_id: str) -> PendingAction:
         """造一条送礼的待结算项（token 单调递增，与确认卡共用一个序列）。"""
         now = time.monotonic()
         token = new_token(self.plugin._action_token_seq)
@@ -416,16 +429,15 @@ class ActionFlow:
             token=token, tool="mc_gift", label=mc_tools.spec_of("mc_gift").label,
             values=dict(values), player=values["player"], server_id=server_id,
             cost=0, steps=steps, deadline=now + RUN_TIMEOUT + 5,
-            karma_delta=values["delta"],
-            origin_umo=str(getattr(event, "unified_msg_origin", "") or ""))
+            karma_delta=values["delta"])
 
-    async def _run_now(self, values: dict, server_id: str, event) -> tuple:
+    async def _run_now(self, values: dict, server_id: str) -> tuple:
         """不等玩家点：steps 交给 MC 立即执行，等它回报。`(状态, ok, 原因)`。
 
         状态 `done` = MC 回报了（结算已在 `handle_action_result` 里做完）；
-        `unreachable` / `timeout` = 谁都没动，`原因` 是给 AI 的话。
+        `unreachable` / `timeout` = 结果需要核对，`原因` 是给 AI 的话。
         """
-        item = self._new_item(values, mc_tools.take_steps(values["items"]), server_id, event)
+        item = self._new_item(values, mc_tools.take_steps(values["items"]), server_id)
         item.done = asyncio.get_running_loop().create_future()
         self.plugin._pending_actions[item.token] = item
         sent = await self.plugin.transport.send_to_mc(
@@ -440,8 +452,8 @@ class ActionFlow:
         except asyncio.TimeoutError:
             self.plugin._pending_actions.pop(item.token, None)
             return "timeout", False, (
-                f"MC 端 {RUN_TIMEOUT:g} 秒没有回话（可能是旧版 MC 插件，不认识即时执行）。"
-                f"东西没动，好感没变，也没有播报。")
+                f"送礼结算超时（编号 {item.token}），执行结果待核实。"
+                "请先核对背包和操作记录，不要重复送礼或再次调用工具。")
         return "done", ok, detail
 
     async def _run_effect(self, event, raw: dict) -> str:
@@ -534,6 +546,8 @@ class ActionFlow:
         # 待确认项与回给 AI 的话术必须用同一个数——算两遍就会各说各话
         # （曾出过「卡片写扣 6、话术说不扣好感」的错）。
         delta = int(karma_delta) if karma_delta is not None else -int(cost)
+        get_extra = getattr(event, "get_extra", None)
+        cid = get_extra("netherlink_cid") if get_extra else None
         token = new_token(self.plugin._action_token_seq)
         self.plugin._action_token_seq = token
         self.plugin._pending_actions = prune_pending(self.plugin._pending_actions, now)
@@ -542,7 +556,7 @@ class ActionFlow:
             server_id=server_id, cost=cost, steps=steps,
             deadline=now + self.plugin.action_confirm_ttl,
             karma_delta=delta,
-            origin_umo=str(getattr(event, "unified_msg_origin", "") or ""))
+            origin_cid=cid or "")
         ok = await self.plugin.transport.send_to_mc(
             {"type": "action_offer", "token": token, "player": player,
              "action": tool, "card": card, "steps": steps,
@@ -581,7 +595,7 @@ class ActionFlow:
         """MC 端执行完 steps 后回报（`action_result{player, token, ok, detail}`）。
 
         执行已经发生在 MC 端，这边做三件事：取走待确认项（防重复）、`ok` 才动好感、
-        把结果写回发起会话。失败与取消都写回，但不动好感。
+        为确认卡保留结果。失败与取消都不动好感。
         ⚠️ 已知小口子：MC 执行完、回报到达之前 AstrBot 掉线 ⇒ 东西给了、好感没扣。接受。
         """
         now = time.monotonic()
@@ -594,32 +608,31 @@ class ActionFlow:
                 f"token={token} ok={ok}")
             return
         await self._settle(item, ok, detail)
-        # 不等玩家点的那种（送礼收下）：工具调用那边正等着这个结果
-        if item.done is not None and not item.done.done():
-            item.done.set_result((ok, detail))
 
     async def _settle(self, item: PendingAction, ok: bool, detail: str) -> None:
-        """结算的**唯一入口**：只有 ok 才动好感；播报、审计、写回会话都在这一处。"""
+        """先完成结算和审计。送礼走工具返回值，确认卡结果留给原对话。"""
         player = item.player
         if not ok:
             logger.info(
                 f"NetherLink: 动作未执行（MC 端回报失败）| 玩家={player} "
                 f"token={item.token} 原因={detail or '未说明'}")
-            self._write_audit(player, item.tool, item.server_id, False, detail,
-                              item.token, 0)
-            await self._append_notice(item, False, detail)
-            return
-        if item.karma_delta:
+        elif item.karma_delta:
             key = self.plugin.karma.identity_key("game", player, "")
             await self.plugin.karma.add(key, item.karma_delta, origin="工具结算")
-        await self._announce(item.tool, item.values, item.server_id, item.cost,
-                             segments=self._segments(item))
-        self._write_audit(player, item.tool, item.server_id, True, "",
-                          item.token, item.karma_delta)
-        await self._append_notice(item, True, "")
+        self._write_audit(player, item.tool, item.server_id, ok, "" if ok else detail,
+                          item.token, item.karma_delta if ok else 0)
+
+        # 此时 MC 已回报，不能因后续群播报缓慢让等待中的送礼工具超时。
+        if item.done is not None and not item.done.done():
+            item.done.set_result((ok, detail))
+        if item.origin_cid:
+            self._queue_notice(item, ok, detail)
+        if ok:
+            await self._announce(item.tool, item.values, item.server_id, item.cost,
+                                 segments=self._segments(item))
 
     # ------------------------------------------------------------------
-    # 播报 / 审计 / 写回会话
+    # 播报 / 审计 / 确认卡结果
     # ------------------------------------------------------------------
     def _segments(self, item: PendingAction) -> list:
         if item.tool == "mc_trade":
@@ -631,47 +644,42 @@ class ActionFlow:
 
     async def _announce(self, tool: str, values: dict, server_id: str, cost: int,
                         segments: list = ()) -> None:
-        """执行成功后在公屏（+ 绑定群）播报。播报失败不连累扣费 / 执行。
-
-        一次可以播几行（送礼是「结果 + AI 的留言」两行），按顺序发。
-        """
+        """只播报一条结算结果。对玩家的回复由 AstrBot 正常发送。"""
         try:
             templates = self.plugin.settings.templates
             player = values["player"]
             server = self.plugin.transport.server_display(server_id)
-            lines = []            # [(模板 id, 占位符, 结构化部件)]
+            parts = []
             if tool == "mc_trade":
-                lines.append(("action_trade", {"summary": mc_tools.segments_text(segments)}, []))
+                key = "action_trade"
+                kw = {"summary": mc_tools.segments_text(segments)}
             elif tool == "mc_gift":
                 accept = values["decision"] == "accept"
-                segs = mc_tools.gift_segments(values["items"])
-                lines.append((
-                    "action_gift_accept" if accept else "action_gift_reject",
-                    {"items": mc_tools.segments_text(segs), "delta": _signed(values["delta"])},
-                    # 带真实 ID 的条目才有悬停：收下后那一格空了，只能靠它
-                    mc_tools.segments_parts(segs)))
-                lines.append(("action_gift_say", {"say": values["message"]}, []))
+                key = "action_gift_accept" if accept else "action_gift_reject"
+                kw = {"items": mc_tools.segments_text(segments), "delta": _signed(values["delta"])}
+                # 收下后原槽位已空，靠结算时的物品信息保留悬停详情。
+                parts = mc_tools.segments_parts(segments)
             elif tool == "mc_effect":
-                lines.append(("action_effect", {
-                    "effect": mc_tools.effect_display_name(values["effect"]),
-                    "duration": mc_tools.format_duration(values["seconds"])}, []))
+                key = "action_effect"
+                kw = {"effect": mc_tools.effect_display_name(values["effect"]),
+                      "duration": mc_tools.format_duration(values["seconds"])}
             else:
-                lines.append(("action_teleport", {"target": values.get("target", "")}, []))
-            for key, kw, parts in lines:
-                tpl = templates.get(key, "")
-                if not tpl:
-                    continue
-                line = self.plugin.transport.fmt(
-                    tpl, **dict(kw, player=player, cost=cost, server=server,
-                                bot=self.plugin.settings.mc_bot_name))
-                if not line:
-                    continue
-                payload = {"type": "bot_reply", "line": line}
-                if parts:
-                    payload["parts"] = parts
-                    payload["player"] = player
-                await self.plugin.transport.send_to_mc(payload, server_id)
-                await self.plugin.transport.broadcast(line)
+                key = "action_teleport"
+                kw = {"target": values.get("target", "")}
+            tpl = templates.get(key, "")
+            if not tpl:
+                return
+            line = self.plugin.transport.fmt(
+                tpl, player=player, cost=cost, server=server,
+                bot=self.plugin.settings.mc_bot_name, **kw)
+            if not line:
+                return
+            payload = {"type": "bot_reply", "line": line}
+            if parts:
+                payload["parts"] = parts
+                payload["player"] = player
+            await self.plugin.transport.send_to_mc(payload, server_id)
+            await self.plugin.transport.broadcast(line)
         except Exception as e:
             logger.warning(f"NetherLink: 工具完成播报失败（忽略）: {e}")
 
@@ -703,52 +711,36 @@ class ActionFlow:
     def _result_text(self, item: PendingAction) -> str:
         if item.tool == "mc_trade":
             return mc_tools.segments_text(self._segments(item))
-        if item.tool == "mc_gift":
-            return "送礼 " + mc_tools.segments_text(self._segments(item))
         if item.tool == "mc_effect":
             v = item.values
             return "%s,持续 %s" % (mc_tools.effect_display_name(v["effect"]),
                                    mc_tools.format_duration(v["seconds"]))
         return "到达 " + str(item.values.get("target", ""))
 
-    async def _append_notice(self, item: PendingAction, ok: bool, detail: str) -> None:
-        """把动作结果追加进发起会话的历史（role=user 的系统通知）。
+    def _queue_notice(self, item: PendingAction, ok: bool, detail: str) -> None:
+        """确认可能发生在 Agent 运行期间，直接改会话历史会使本轮写入器的版本失效。"""
+        head = f"[确认卡结果] {item.player} 的「{item.label}」"
+        if ok:
+            text = (f"{head}已确认并执行完成，无需再次执行。"
+                    f"{self._result_text(item)}，好感变化 {_signed(item.karma_delta)}。")
+        elif "取消" in detail:
+            text = f"{head}已取消，未执行，好感未变。"
+        else:
+            text = f"{head}执行失败，好感未变。{detail}"
+        self._notices.append(ActionNotice(time.monotonic() + NOTICE_TTL,
+                                          item.origin_cid, item.token, text[:512]))
 
-        不写回的话，AI 的上下文里没有「玩家点了确认」这件事，下次聊天它会说
-        没收到确认。纯旁路：拿不到会话或任何异常都只记 warning。
-        """
-        umo = str(getattr(item, "origin_umo", "") or "")
-        if not umo:
-            return
-        try:
-            mgr = getattr(self.plugin.context, "conversation_manager", None)
-            if mgr is None:
-                return
-            cid = await mgr.get_curr_conversation_id(umo)
-            if not cid:
-                return
-            head = f"[系统通知] 你为 {item.player} 发起的「{item.label}」"
-            if ok:
-                if item.karma_delta < 0:
-                    how = f"消耗 {abs(item.karma_delta)} 好感"
-                elif item.karma_delta > 0:
-                    how = f"好感 +{item.karma_delta}"
-                else:
-                    how = "不涉及好感"
-                text = (f"{head}已被点击确认并执行完成,无需再次执行。\n"
-                        f"结果:{self._result_text(item)},{how}")
-            elif "取消" in (detail or ""):
-                text = f"{head}被玩家取消,未执行,好感未变。"
-            else:
-                text = f"{head}执行失败,未生效,好感未变。" + \
-                    (f"\n原因:{detail}" if detail else "")
-            # 用纯 dict（与 AstrBot 自己的 history_saver 同款），不依赖版本间可能漂移的类
-            await mgr.add_message_pair(
-                cid,
-                {"role": "user", "content": text},
-                {"role": "assistant", "content": "[已记录]"},
-            )
-            logger.info(
-                f"NetherLink: 工具结果已写回会话 | umo={umo} 玩家={item.player} ok={ok}")
-        except Exception as e:
-            logger.warning(f"NetherLink: 工具结果写回会话失败（忽略）: {e}")
+    def pending_notices(self, cid: str) -> dict[int, str]:
+        """只取原对话的结果，限制每次请求的注入量。"""
+        now = time.monotonic()
+        while self._notices and self._notices[0].expires_at <= now:
+            self._notices.popleft()
+        matches = [(n.token, n.text) for n in self._notices if n.cid == cid]
+        return dict(matches[:NOTICE_BATCH])
+
+    def acknowledge_notices(self, cid: str, tokens: list[int]) -> None:
+        """只清理模型已看到的批次，保留生成回复期间收到的新回执。"""
+        self._notices = deque(
+            (n for n in self._notices if n.cid != cid or n.token not in tokens),
+            maxlen=NOTICE_LIMIT,
+        )

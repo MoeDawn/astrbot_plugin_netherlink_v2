@@ -746,6 +746,9 @@ class NetherLinkPlugin(Star):
         """
         try:
             game = self._is_game_event(event)
+            # 绑定本次请求实际使用的对话，避免确认时读到群里新切换的对话。
+            cid = getattr(getattr(req, "conversation", None), "cid", "") or ""
+            event.set_extra("netherlink_cid", cid)
             if game:
                 # 身份先记到事件上，与这次请求要不要注入无关：工具靠它认出「游戏侧发起」。
                 # 放在「已注入就返回」后面的话，同一请求第二次进钩子的那个事件就会被当成 QQ 侧
@@ -768,12 +771,26 @@ class NetherLinkPlugin(Star):
                     qq_id=str(event.get_sender_id() or ""),
                 )
                 who = f"发起者 {identity}，{'是' if is_admin else '不是'}管理员"
-            _append_ephemeral_user_context(req, text)
+            notices = self.actions.pending_notices(cid) if cid else {}
+            if notices:
+                text += "\n\n" + "\n".join(notices.values())
+            if not _append_ephemeral_user_context(req, text):
+                return
+            if notices:
+                event.set_extra("netherlink_notice_tokens", list(notices))
             # 每次请求都走这里，info 会刷屏；真要排查时打开 debug
             logger.debug(f"NetherLink: 已注入对话上下文 —— {who}")
         except Exception as e:
             logger.error(f"NetherLink: 注入对话上下文失败: {e}")
 
+
+    @filter.on_llm_response()
+    async def acknowledge_action_notices(self, event, resp) -> None:
+        # 其他插件可能在请求阶段停止事件，等到模型确实返回后再消费通知。
+        tokens = event.get_extra("netherlink_notice_tokens")
+        if tokens and getattr(resp, "role", None) == "assistant":
+            self.actions.acknowledge_notices(event.get_extra("netherlink_cid"), tokens)
+            event.set_extra("netherlink_notice_tokens", None)
 
     @filter.on_decorating_result()
     async def forward_qq_reply_to_mc(self, event) -> None:
