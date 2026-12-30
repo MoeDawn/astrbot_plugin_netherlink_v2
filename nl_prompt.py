@@ -36,7 +36,7 @@ def _has_injected_context(req) -> bool:
     return False
 
 
-def _append_ephemeral_user_context(req, text: str) -> None:
+def _append_ephemeral_user_context(req, text: str) -> bool:
     """把一段**逐请求变化**的上下文追加到用户消息末尾（不写进会话历史）。
 
     🔴 **为什么不塞 system_prompt**：system prompt 是提示缓存的**前缀**，
@@ -50,14 +50,14 @@ def _append_ephemeral_user_context(req, text: str) -> None:
     ⚠️ 失败一律静默跳过：注入失败不能连累对话本身。
     """
     if not (text or "").strip():
-        return  # 空文本是正常情况（模板渲染成空），不必报
+        return False  # 空文本是正常情况（模板渲染成空），不必报
     if TextPart is None:
         # 🔴 **不静默**：导入失败时注入等于没做，而调用方会照打「已注入」。
         logger.error(
             "NetherLink: TextPart 不可用，身份注入被跳过 —— "
             "本版 AstrBot 的 astrbot.api.agents 路径可能已变"
         )
-        return
+        return False
     parts = getattr(req, "extra_user_content_parts", None)
     if parts is None:
         # 🔴 同上：req 上没有这个字段时追加无处可去。
@@ -65,7 +65,7 @@ def _append_ephemeral_user_context(req, text: str) -> None:
             "NetherLink: req 上没有 extra_user_content_parts"
             f"（类型 {type(req).__name__}），身份注入被跳过"
         )
-        return
+        return False
     before = len(parts)
     part = TextPart(text=text)
     mark = getattr(part, "mark_as_temp", None)
@@ -79,6 +79,7 @@ def _append_ephemeral_user_context(req, text: str) -> None:
         f"NetherLink: 身份块已追加到用户消息（{before} -> {len(parts)} 块，"
         f"{len(text)} 字）"
     )
+    return True
 
 
 # 非文本组件 → 占位符。⚠️ **缺失的后果是静默的**：群友发张图，
